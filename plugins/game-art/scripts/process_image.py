@@ -16,7 +16,6 @@ Run with `uv run scripts/process_image.py --input raw.png --out sprite.png ...`.
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import sys
 from pathlib import Path
@@ -29,6 +28,8 @@ CHROMA_HARD = 120
 CHROMA_SOFT = 260
 # Alpha mínimo para um pixel de pixel art contar como sólido.
 ALPHA_SOLID = 128
+# Abaixo disto o pixel é resíduo invisível que o gerador deixa no fundo.
+ALPHA_EMPTY = 16
 # Quanto os canais altos do chroma podem passar dos baixos antes do despill para o
 # pixel contar como tingido pelo fundo.
 TINT = 40
@@ -189,16 +190,6 @@ def preview(image: Image.Image, pixel_art: bool) -> Image.Image:
     return image
 
 
-def thumb_json(image: Image.Image, side: int, pixel_art: bool) -> str:
-    """Os pixels da miniatura do painel, até `side` de lado, em RGBA base64 (o mod desenha no terminal ou em SVG)."""
-    rgba = image.convert("RGBA")
-    scale = min(1.0, side / max(rgba.size))
-    if scale < 1:
-        size = (max(1, round(rgba.width * scale)), max(1, round(rgba.height * scale)))
-        rgba = rgba.resize(size, Image.Resampling.NEAREST if pixel_art else Image.Resampling.BOX)
-    return json.dumps({"width": rgba.width, "height": rgba.height, "rgba": base64.b64encode(rgba.tobytes()).decode("ascii")})
-
-
 def process(args: argparse.Namespace) -> tuple[Image.Image, list[str]]:
     """A imagem pronta e os avisos sobre ela: não bloqueiam, quem decide é quem pediu."""
     image = Image.open(args.input)
@@ -236,8 +227,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seamless", action="store_true", help="blend the edges so the image tiles in both axes")
     parser.add_argument("--pot", action="store_true", help="round each side to the nearest power of two")
     parser.add_argument("--preview", type=Path, help="also write a preview of at most 512 px here")
-    parser.add_argument("--thumb", type=Path, help="also write the panel thumbnail pixels (JSON) here")
-    parser.add_argument("--thumb-side", type=int, default=32, help="largest side of the thumbnail, in pixels")
     parser.add_argument("--expect-alpha", action="store_true", help="warn when the input has no transparency")
     parser.add_argument("--nearest", action="store_true", help="pixel art: nearest-neighbour scaling, hard alpha")
     return parser
@@ -255,9 +244,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.preview is not None:
         args.preview.parent.mkdir(parents=True, exist_ok=True)
         preview(image, args.nearest).save(args.preview, format="PNG")
-    if args.thumb is not None:
-        args.thumb.parent.mkdir(parents=True, exist_ok=True)
-        args.thumb.write_text(thumb_json(image, args.thumb_side, args.nearest))
     print(json.dumps({"width": image.width, "height": image.height, "warnings": warnings}))
     return 0
 

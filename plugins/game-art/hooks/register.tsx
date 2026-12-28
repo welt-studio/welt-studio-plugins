@@ -7,19 +7,22 @@ import { generateAsset, keepVariant, outcomeText } from './lib/asset'
 import type { AssetOutcome, AssetSettings } from './lib/asset'
 import { findProject } from './lib/engine'
 import { isPending, scanGallery, unchoose, whenOf } from './lib/gallery'
-import { detailOf, fileName, inlineText, isSelected, PLACED_TEXT, relativeTo, savedByKind, summaryOf } from './lib/panel'
+import { ALL_KINDS, cell, fileName, inlineText, isSelected, kindsIn, optionsOf, PLACED_TEXT, relativeTo, savedByKind, summaryOf, tileName, tilesOf, viewOf } from './lib/panel'
 import type { GalleryEntry } from './lib/gallery'
+import { messageOf } from './lib/host'
 import type { Host } from './lib/host'
-import { KIND_SPECS, KINDS } from './lib/kinds'
+import { KIND_SPECS } from './lib/kinds'
 import { KEEP_DESCRIPTION, KEEP_ID, KEEP_NAME, KEEP_SCHEMA, parseKeep } from './lib/keep'
 import type { KeepInput } from './lib/keep'
-import type { GameArtGalleryEntry, GameArtJobs, GameArtSelection } from '../types'
-import { openerFor, openImage, outcomeBlocks } from './lib/preview'
+import type { GameArtGalleryEntry, GameArtJobs, GameArtSelection, GameArtViewer } from '../types'
+import { openersFor, openImage, outcomeBlocks } from './lib/preview'
 import type { Opener } from './lib/preview'
+import { makePanelImages, panelPath } from './lib/pictures'
+import { openBeside, showOf, syncViewer, viewOver } from './lib/viewer'
 import type { AssetInput } from './lib/request'
-import { fitThumb, parseThumb, rasterOf, svgOf, svgWithPng, THUMB_SIDE } from './lib/thumb'
-import type { Thumb } from './lib/thumb'
-import { finalFile, previewFile, thumbFile } from './lib/workdir'
+import { cellSizeOf, parsePixels, rasterOf } from './lib/raster'
+import type { Pixels } from './lib/raster'
+import { finalFile, panelFile, pixelsFile, rawFile, RUN_FILE, singlePictureFile, tileFile } from './lib/workdir'
 import type { Variant } from './lib/workdir'
 import { INPUT_SCHEMA, parseInput, PLUGIN_NAME, TOOL_DESCRIPTION, TOOL_ID, TOOL_NAME } from './lib/request'
 import { INIT_STYLE_DESCRIPTION, INIT_STYLE_ID, INIT_STYLE_NAME, INIT_STYLE_SCHEMA, initStyle } from './lib/style'
@@ -34,8 +37,11 @@ const selectedAtom = atom({ plugin: 'game-art', key: 'selected' } as const, null
 const inlineAtom = atom({ plugin: 'game-art', key: 'inline' } as const, '')
 const inlineRepliesAtom = atom({ plugin: 'game-art', key: 'inlineReplies' } as const, 0)
 
-/** Tamanho, em px de tela, de cada pixel da miniatura em SVG. */
-const SVG_PIXEL = 4
+const picturesAtom = atom({ plugin: 'game-art', key: 'pictures' } as const, 0)
+const pictureErrorsAtom = atom({ plugin: 'game-art', key: 'pictureErrors' } as const, {} as Record<string, string>)
+const filterAtom = atom({ plugin: 'game-art', key: 'filter' } as const, ALL_KINDS as string)
+const viewerAtom = atom({ plugin: 'game-art', key: 'viewer' } as const, null as GameArtViewer | null)
+const isExpandedAtom = atom({ plugin: 'game-art', key: 'isExpanded' } as const, false)
 
 const COMMAND = 'game-art'
 /** Largura da galeria na conversa quando a superfície não informa a dela. */
@@ -44,10 +50,27 @@ const PANE = 'game-art-gallery'
 const PANE_TITLE = 'game-art'
 /** Quantos assets gravados o painel lista (os mais novos). */
 const PANE_SAVED_LIMIT = 40
-/** A partir desta largura o painel põe lista e detalhe lado a lado; abaixo, empilha. */
-const WIDE_COLUMNS = 90
+/**
+ * A partir desta largura o painel põe lista e detalhe lado a lado; abaixo, empilha, para a imagem usar a largura toda:
+ * no terminal, coluna é resolução.
+ */
+const WIDE_COLUMNS = 140
+/**
+ * A imagem no terminal usa a altura do painel menos o que o cabeçalho, os textos e os botões ocupam: com a letra do
+ * terminal menor cabem mais células, e a imagem ganha detalhe.
+ */
+const PICTURE_CHROME_ROWS = 13
+const PICTURE_MIN_ROWS = 10
+/** Altura do painel quando a superfície não informa a dela. */
+const DEFAULT_ROWS = 37
+/** De quanto em quanto tempo o mod fala com o visualizador ao lado. */
+const VIEWER_POLL_MS = 400
 const LIST_MAX_COLUMNS = 52
 const NAME_MAX_COLUMNS = 24
+/** Largura de cada miniatura da grade, e quantas aparecem antes do "show all". */
+const TILE_COLUMNS = 24
+const TILE_NAME_COLUMNS = 22
+const TILE_LIMIT = 12
 
 function hostOf($: EngineInterface): Host {
   return {
@@ -87,13 +110,9 @@ async function codexHomeOf($: EngineInterface): Promise<string> {
 }
 
 /** `surface`: a de quem desenhou o clique; sem ela (uma tool), só o ambiente diz. */
-async function openerOf($: EngineInterface, surface?: RenderSurface): Promise<Opener> {
+async function openersOf($: EngineInterface, surface?: RenderSurface): Promise<Opener[]> {
   const procVersion = await $.fs.read('/proc/version').catch(() => undefined)
-  return openerFor(surface, await $.env.get('TERM_PROGRAM'), procVersion)
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return openersFor(surface, await $.env.get('TERM_PROGRAM'), procVersion)
 }
 
 type Configured = Pick<AssetSettings, 'codexModel' | 'generationTimeoutMs'>
@@ -109,6 +128,42 @@ async function refreshGallery($: EngineInterface): Promise<void> {
   await update($, rootAtom, () => root)
   const entries = await scanGallery(host, root)
   await update($, galleryAtom, () => entries)
+  void drawPictures($, entries)
+}
+
+/** A galeria que espera as imagens dela, e se já há uma passada fazendo as de outra. */
+let queued: GameArtGalleryEntry[] | undefined
+let isDrawing = false
+
+/** Faz em segundo plano o que o painel mostra de cada imagem; até lá ele diz que está preparando. Uma passada por vez. */
+async function drawPictures($: EngineInterface, entries: GameArtGalleryEntry[]): Promise<void> {
+  queued = entries
+  if (isDrawing) return
+  isDrawing = true
+  try {
+    while (queued) {
+      const next: GameArtGalleryEntry[] = queued
+      queued = undefined
+      await drawGallery($, next)
+    }
+  } catch (error) {
+    // Num reload o `$` já recusa tudo, inclusive o toast: não há a quem avisar.
+    try {
+      $.ui.toast(`game-art: could not prepare the panel images (${messageOf(error)})`)
+    } catch {}
+  } finally {
+    isDrawing = false
+  }
+}
+
+async function drawGallery($: EngineInterface, entries: GameArtGalleryEntry[]): Promise<void> {
+  // A cada leva pronta, e não só no fim: as mais novas aparecem primeiro.
+  const errors = await makePanelImages(hostOf($), $.plugin.root, entries, () => update($, picturesAtom, count => count + 1))
+  const known = await read($, pictureErrorsAtom)
+  await update($, pictureErrorsAtom, () => errors)
+  // Cada refresh tenta de novo; só uma falha nova avisa.
+  const fresh = Object.entries(errors).filter(([panel]) => !(panel in known))
+  if (fresh[0]) $.ui.toast(`game-art: could not draw ${fresh.length === 1 ? 'a preview' : `${fresh.length} previews`} (${fresh[0][1]})`)
 }
 
 /**
@@ -128,9 +183,10 @@ async function isTrueColor($: EngineInterface): Promise<boolean> {
   return colorterm === 'truecolor' || colorterm === '24bit'
 }
 
-/** O que o painel desenha de uma variação: os pixels da miniatura e, fora do terminal, o PNG do preview. */
-type Picture = { thumb: Thumb | undefined; png: string | undefined }
-const NO_PICTURE: Picture = { thumb: undefined, png: undefined }
+/** Como a superfície mostra imagem: SVG (VS Code, desktop, celular), PNG (kitty, Ghostty) ou células coloridas. */
+type PictureMode = 'svg' | 'png' | 'cells'
+/** O que o painel desenha de uma variação; `isGone` quando o run saiu do disco. */
+type Picture = { pixels?: Pixels; png?: string; svg?: string; isGone?: true; error?: string }
 
 /**
  * O `Image` mostra o PNG de verdade só onde o terminal fala o protocolo gráfico do kitty (kitty, Ghostty); nos outros
@@ -142,16 +198,94 @@ async function hasKittyGraphics($: EngineInterface): Promise<boolean> {
   return (await $.env.get('TERM_PROGRAM'))?.toLowerCase() === 'ghostty'
 }
 
-async function loadPicture($: EngineInterface, runDir: string, variant: Variant, withPng: boolean): Promise<Picture> {
+async function loadPicture($: EngineInterface, { runDir, frames }: GalleryEntry, variant: Variant, mode: PictureMode, svgFile = panelFile): Promise<Picture> {
   const host = hostOf($)
-  const thumb = parseThumb(await host.readText(`${runDir}/${thumbFile(variant)}`))
-  return { thumb, png: withPng && thumb ? await host.readBase64(`${runDir}/${previewFile(variant)}`) : undefined }
+  if (mode === 'svg') {
+    const svg = await host.readText(`${runDir}/${svgFile(variant)}`)
+    if (svg !== undefined) return { svg }
+  }
+  const pixels = parsePixels(await host.readText(`${runDir}/${pixelsFile(variant)}`))
+  if (pixels === undefined) {
+    if (!(await host.exists(`${runDir}/${RUN_FILE}`))) return { isGone: true }
+    const error = (await read($, pictureErrorsAtom))[panelPath(runDir, variant)]
+    return error === undefined ? {} : { error }
+  }
+  return mode === 'png' ? { pixels, png: await host.readBase64(`${runDir}/${singlePictureFile(variant, frames !== undefined)}`) } : { pixels }
 }
 
 /** Clique no painel: abre a imagem no visualizador (aba do VS Code, Windows pelo WSL, ou xdg-open). */
 async function openFromPane($: EngineInterface, surface: RenderSurface, path: string): Promise<void> {
-  const failed = await openImage(hostOf($), await openerOf($, surface), path)
+  const host = hostOf($)
+  if (!(await host.exists(path))) {
+    $.ui.toast(`game-art: ${path} is not there any more: it was moved or deleted`)
+    await refreshGallery($)
+    return
+  }
+  const failed = await openImage(host, await openersOf($, surface), path)
   if (failed) $.ui.toast(`game-art: ${failed}`)
+}
+
+/** A distribuição do WSL quando dá para dividir a janela do Windows Terminal; undefined em qualquer outro terminal. */
+async function splitDistro($: EngineInterface): Promise<string | undefined> {
+  if (!(await $.env.get('WT_SESSION')) || (await $.env.get('TERM_PROGRAM')) === 'vscode') return undefined
+  return $.env.get('WSL_DISTRO_NAME')
+}
+
+/** Clique em "view": as imagens de verdade ao lado do Claude Code, ou por cima dele onde a janela não se divide. */
+async function viewFromPane($: EngineInterface, configured: Configured, entry: GalleryEntry, variants: readonly Variant[]): Promise<void> {
+  const host = hostOf($)
+  const now = await $.clock.now()
+  // Em /tmp, e sem espaço no nome: o caminho atravessa a linha de comando do Windows.
+  const dir = `/tmp/game-art-view-${now}-${Math.random().toString(36).slice(2, 8)}`
+  const show = showOf(entry, variants)
+  // Reservado antes de abrir: um segundo clique no meio do caminho não abre outro.
+  const opening: GameArtViewer = { dir, sent: show, seq: 0, startedAt: now, isUp: false }
+  if ((await update($, viewerAtom, current => current ?? opening))?.dir !== dir) return
+  let isFollowed = false
+  try {
+    const distro = await splitDistro($)
+    isFollowed = distro !== undefined && (await openBeside(host, $.plugin.root, distro, dir, show))
+    if (isFollowed) {
+      followViewer($, configured)
+      return
+    }
+    const failed = await viewOver(host, $.plugin.root, dir, show)
+    if (failed) $.ui.toast(`game-art: ${failed}`)
+  } finally {
+    if (!isFollowed) await update($, viewerAtom, () => null)
+  }
+}
+
+/** Enquanto o visualizador está aberto: mostra nele o que o painel destaca e grava a opção escolhida nele. */
+function followViewer($: EngineInterface, configured: Configured): void {
+  let isBusy = false
+  const timer = $.clock.every(VIEWER_POLL_MS, async () => {
+    if (isBusy) return
+    isBusy = true
+    try {
+      if (!(await syncOnce($, configured))) timer.cancel()
+    } catch {
+      // Um reload no meio da volta: o próximo carregamento retoma pelo estado.
+    } finally {
+      isBusy = false
+    }
+  })
+}
+
+/** Uma volta; devolve se o visualizador continua aberto. */
+async function syncOnce($: EngineInterface, configured: Configured): Promise<boolean> {
+  const viewer = await read($, viewerAtom)
+  if (viewer === null) return false
+  const gallery = await read($, galleryAtom)
+  const { detail, shown } = viewOf(gallery, await read($, filterAtom), await read($, selectedAtom))
+  const synced = await syncViewer(hostOf($), viewer, detail && showOf(detail.entry, shown), await $.clock.now())
+  if (JSON.stringify(synced.viewer) !== JSON.stringify(viewer)) await update($, viewerAtom, () => synced.viewer)
+  if (synced.warning) $.ui.toast(`game-art: ${synced.warning}`)
+  const { pick } = synced
+  const entry = pick && gallery.find(candidate => candidate.runDir === pick.runDir)
+  // Uma tecla repetida antes de a tela mudar não grava a mesma opção duas vezes.
+  if (pick && entry && !entry.saved.some(saved => saved.variant === pick.variant)) await keepFromPane($, configured, pick.runDir, pick.variant)
+  return synced.viewer !== null
 }
 
 /** Clique em "gravar" no painel: o mesmo keep_variant que o Claude chama. */
@@ -164,7 +298,7 @@ async function keepFromPane($: EngineInterface, configured: Configured, runDir: 
   await settle($, outcome, false)
   if (outcome.kind === 'asset') {
     const { path } = outcome.report
-    await update($, selectedAtom, () => ({ runDir, variant, path }))
+    await update($, selectedAtom, () => ({ runDir, path }))
   }
 }
 
@@ -183,7 +317,7 @@ async function settle($: EngineInterface, outcome: AssetOutcome, open: boolean):
   showPane($)
   if (outcome.kind === 'asset') {
     if (open) {
-      const failed = await openImage(hostOf($), await openerOf($), outcome.report.path)
+      const failed = await openImage(hostOf($), await openersOf($), outcome.report.animation?.gif ?? outcome.report.path)
       if (failed) outcome.report.warnings.push(failed)
     }
     $.ui.toast(`game-art: ${outcome.report.path}`)
@@ -252,14 +386,178 @@ async function runInBackground($: EngineInterface, settings: AssetSettings, requ
  * A galeria: o painel lateral a desenha e, onde a superfície não põe painéis (a extensão do VS Code), a resposta do
  * /game-art na conversa.
  */
-async function galleryTree($: EngineInterface, e: RenderInput<'Pane' | 'CommandOutput'>, configured: Configured, available: number) {
+async function galleryTree($: EngineInterface, e: RenderInput<'Pane' | 'CommandOutput'>, configured: Configured, available: number, availableRows = DEFAULT_ROWS) {
   const elements = $.ui.resolve(e)
-  const { Box, Button, Text } = elements
+  const { Box, Button, Progress, Select, Text } = elements
+  // A superfície decide, não um `in` na tabela: a do terminal também responde por elementos que ele não desenha.
+  const Svg = e.surface === 'terminal' ? undefined : $.ui.resolve(e as typeof e & { surface: 'vscode' }).Svg
   const root = await read($, rootAtom)
-  const gallery = await read($, galleryAtom)
+  const everything = await read($, galleryAtom)
   const jobs = await read($, jobsAtom)
-  const detail = detailOf(gallery, await read($, selectedAtom))
+  const filter = await read($, filterAtom)
+  const { gallery, detail, shown } = viewOf(everything, filter, await read($, selectedAtom))
   const confirming = await read($, confirmingAtom)
+  // Ler o contador inscreve este desenho: quando as imagens ficam prontas, ele se refaz.
+  await read($, picturesAtom)
+
+  const kittyGraphics = e.surface === 'terminal' && (await hasKittyGraphics($))
+  const mode: PictureMode = e.surface !== 'terminal' ? 'svg' : kittyGraphics ? 'png' : 'cells'
+  // Com a imagem de verdade ao lado, a miniatura em células só tomaria o espaço dos botões.
+  const viewer = await read($, viewerAtom)
+  const isBeside = e.surface === 'terminal' && viewer?.isUp === true
+  const pictures = isBeside ? [] : await Promise.all(shown.map(variant => loadPicture($, detail!.entry, variant, mode)))
+
+  // Uma imagem desenhada: SVG fora do terminal, Image no kitty/Ghostty, Raster nos outros terminais.
+  const view = ({ pixels, png, svg, isGone, error }: Picture, columns: number, key: string, alt: string) => {
+    if (isGone) return <Text dimColor>(the run files were moved or deleted: press refresh)</Text>
+    if (error !== undefined) return <Text color="error">(could not draw the preview: {error}; use open)</Text>
+    if (svg && Svg) return <Svg source={svg} alt={alt} />
+    if (pixels === undefined || Svg) return <Text dimColor>(preparing the preview)</Text>
+    const { Image, Raster } = $.ui.resolve(e as typeof e & { surface: 'terminal' })
+    const maxRows = Math.max(PICTURE_MIN_ROWS, availableRows - PICTURE_CHROME_ROWS)
+    if (png) {
+      const size = cellSizeOf(pixels, columns, maxRows)
+      return <Image key={key} source={{ png }} columns={size.columns} rows={size.rows} alt={alt} />
+    }
+    return <Raster key={key} {...rasterOf(pixels, columns, maxRows)} />
+  }
+
+  // Uma opção de um run: a imagem e, embaixo, "chosen" (com o arquivo e o unchoose) quando já está no projeto, ou
+  // "save" quando não; open nas duas. O unchoose apaga um arquivo do projeto, então pede um segundo clique.
+  const option = (entry: GalleryEntry, variant: Variant, picture: Picture, columns: number, width?: string) => {
+    const chosen = entry.saved.find(item => item.variant === variant)
+    const isConfirming = chosen !== undefined && confirming === chosen.path
+    return (
+      <Box key={`choice-${entry.runDir}-${variant}`} flexDirection="column" width={width}>
+        {!isBeside && view(picture, columns, `picture-${entry.runDir}-${variant}`, `${entry.name} ${variant}`)}
+        <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
+          {chosen ? (
+            <Text>
+              <Text bold color="success">{`chosen ${variant}`}</Text>
+              <Text dimColor> · {fileName(chosen.path)}</Text>
+            </Text>
+          ) : (
+            <Button key={`keep-${entry.runDir}-${variant}`} variant="primary" onPress={() => keepFromPane($, configured, entry.runDir, variant)}>
+              {`save ${variant}`}
+            </Button>
+          )}
+          <Button key={`view-${entry.runDir}-${variant}`} onPress={() => openFromPane($, e.surface, chosen?.path ?? `${entry.runDir}/${finalFile(variant)}`)}>
+            open
+          </Button>
+          {entry.frames !== undefined && (
+            <Button key={`play-${entry.runDir}-${variant}`} onPress={() => openFromPane($, e.surface, `${entry.runDir}/${rawFile(variant, true)}`)}>
+              play
+            </Button>
+          )}
+          {chosen && !isConfirming && (
+            <Button key={`unchoose-${entry.runDir}-${variant}`} plain dimColor onPress={() => update($, confirmingAtom, () => chosen.path)}>
+              unchoose
+            </Button>
+          )}
+        </Box>
+        {chosen && isConfirming && (
+          <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
+            <Text color="error">{`delete ${fileName(chosen.path)}?`}</Text>
+            <Button key={`confirm-${entry.runDir}-${variant}`} onPress={() => unchooseFromPane($, entry.runDir, chosen.path)}>
+              confirm
+            </Button>
+            <Button key={`cancel-${entry.runDir}-${variant}`} plain onPress={() => update($, confirmingAtom, () => null)}>
+              cancel
+            </Button>
+          </Box>
+        )}
+      </Box>
+    )
+  }
+
+  const kinds = kindsIn(everything)
+  const framesText = detail?.entry.frames ? ` · ${detail.entry.frames} frames` : ''
+  const header = (
+    <Box key="header" flexDirection="column">
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+        <Text>
+          <Text bold>{root === '' ? 'no project' : fileName(root)}</Text>
+          <Text dimColor> · {summaryOf(everything)}</Text>
+        </Text>
+        <Box flexDirection="row" alignItems="center" columnGap={1}>
+          {kinds.length > 1 && (
+            <Select
+              key="filter"
+              value={gallery === everything ? ALL_KINDS : filter}
+              options={[
+                { value: ALL_KINDS, label: 'all kinds' },
+                ...kinds.map(({ kind, count }) => ({ value: kind, label: `${KIND_SPECS[kind].folder} (${count})` })),
+              ]}
+              onSelect={picked => void update($, filterAtom, () => picked)}
+            />
+          )}
+          <Button key="refresh" plain dimColor onPress={() => refreshGallery($)}>refresh</Button>
+        </Box>
+      </Box>
+      {jobs.length > 0 && <Progress label={`generating ${jobs.join(', ')}`} />}
+    </Box>
+  )
+  const detailText = detail && (
+    <Box flexDirection="column">
+      <Text bold size="heading" wrap="truncate-middle">{detail.kind === 'saved' ? fileName(detail.item.path) : detail.entry.name}</Text>
+      <Text dimColor size="caption">
+        {detail.kind === 'saved'
+          ? `${detail.entry.kind}${framesText} · ${detail.item.width}x${detail.item.height} · ${whenOf(detail.entry.id)} · ${relativeTo(root, detail.item.path)}`
+          : `${detail.entry.kind}${framesText} · ${whenOf(detail.entry.id)} · choose one to save into the project`}
+      </Text>
+    </Box>
+  )
+  const saveHint = detail?.kind === 'saved' && shown.length > 1 && (
+    <Text dimColor size="caption">saving another option adds a file next to it; nothing is replaced</Text>
+  )
+
+  if (Svg) {
+    const tiles = tilesOf(gallery)
+    const visible = (await read($, isExpandedAtom)) ? tiles : tiles.slice(0, TILE_LIMIT)
+    const covers = await Promise.all(visible.map(({ entry, item }) => loadPicture($, entry, item?.variant ?? entry.choices[0] ?? 'a', mode, tileFile)))
+    // Lado a lado, as opções dividem a largura; a folga de 2% é o espaço entre elas.
+    const optionWidth = shown.length > 1 ? `${Math.floor(100 / shown.length) - 2}%` : undefined
+    return (
+      <Box flexDirection="column" gap={1}>
+        {header}
+        {detail && (
+          <Box key="detail" flexDirection="column" gap={1}>
+            <Box flexDirection="row" flexWrap="wrap" alignItems="flex-end" columnGap={1} rowGap={1}>
+              {shown.map((variant, slot) => option(detail.entry, variant, pictures[slot] ?? {}, 0, optionWidth))}
+            </Box>
+            {detailText}
+            {saveHint}
+          </Box>
+        )}
+        {tiles.length === 0 && <Text dimColor>Ask Claude for an asset; it shows up here.</Text>}
+        {tiles.length > 1 && (
+          <Box key="grid" flexDirection="row" flexWrap="wrap" gap={1}>
+            {visible.map(({ entry, item }, slot) => {
+              const isOn = isSelected(detail, entry, item)
+              const name = tileName(item?.path ?? entry.name, TILE_NAME_COLUMNS)
+              const key = item ? `open-${item.path}` : `pending-${entry.runDir}`
+              const selection: GameArtSelection = { runDir: entry.runDir, ...(item && { path: item.path }) }
+              return (
+                <Box key={`tile-${key}`} flexDirection="column" width={TILE_COLUMNS} padding={0.5} borderStyle="round" borderColor={isOn ? 'claude' : 'promptBorder'} borderDimColor={!isOn}>
+                  {view(covers[slot] ?? {}, 0, `cover-${key}`, name)}
+                  <Button key={key} plain onPress={() => update($, selectedAtom, () => selection)}>
+                    <Text bold={isOn}>{name}</Text>
+                  </Button>
+                  <Text size="caption" dimColor={item !== undefined} color={item ? undefined : 'warning'}>
+                    {item ? `${item.width}x${item.height}` : `choose: ${optionsOf(entry)}`}
+                  </Text>
+                </Box>
+              )
+            })}
+          </Box>
+        )}
+        {visible.length < tiles.length && (
+          <Button key="show-all" onPress={() => update($, isExpandedAtom, () => true)}>{`show all ${tiles.length}`}</Button>
+        )}
+      </Box>
+    )
+  }
+
   const pending = gallery.filter(isPending)
   const sections = savedByKind(gallery, PANE_SAVED_LIMIT)
   const columns = Math.max(24, available)
@@ -268,28 +566,6 @@ async function galleryTree($: EngineInterface, e: RenderInput<'Pane' | 'CommandO
   const detailWidth = isWide ? columns - listWidth - 1 : columns
   // Largura útil de dentro de uma caixa com borda e uma coluna de respiro de cada lado.
   const inner = (width: number) => Math.max(8, width - 4)
-
-  const kittyGraphics = e.surface === 'terminal' && (await hasKittyGraphics($))
-  const withPng = e.surface !== 'terminal' || kittyGraphics
-  const approximate = e.surface === 'terminal' && !kittyGraphics && !(await isTrueColor($))
-  // Uma miniatura desenhada: Image no kitty/Ghostty, Raster nos outros terminais, SVG fora do terminal.
-  const view = ({ thumb, png }: Picture, side: number, key: string, alt: string) => {
-    if (thumb === undefined) return <Text dimColor>(no preview)</Text>
-    const fitted = fitThumb(thumb, side)
-    if (e.surface === 'terminal') {
-      const { Image, Raster } = $.ui.resolve(e as typeof e & { surface: 'terminal' })
-      const cells = rasterOf(fitted)
-      if (kittyGraphics && png) return <Image key={key} source={{ png }} columns={cells.columns} rows={cells.rows} alt={alt} />
-      return <Raster key={key} {...cells} />
-    }
-    if (!('Svg' in elements)) return <Text dimColor>{alt}</Text>
-    // O PNG real quando cabe no Svg; senão, os pixels da miniatura.
-    const source = (png && svgWithPng(png, fitted, SVG_PIXEL)) || svgOf(fitted, SVG_PIXEL)
-    return <elements.Svg source={source} alt={alt} />
-  }
-  // As variações que o detalhe mostra: todas as opções do run, ou só a do asset quando o run teve uma.
-  const shown = detail === undefined ? [] : detail.entry.choices.length > 1 ? detail.entry.choices : detail.kind === 'saved' ? [detail.item.variant] : []
-  const pictures = await Promise.all(shown.map(variant => loadPicture($, detail!.entry.runDir, variant, withPng)))
   const nameWidth = Math.min(
     NAME_MAX_COLUMNS,
     Math.max(8, ...pending.map(entry => entry.name.length), ...sections.flatMap(section => section.rows.map(row => fileName(row.item.path).length))),
@@ -298,67 +574,17 @@ async function galleryTree($: EngineInterface, e: RenderInput<'Pane' | 'CommandO
   // Marcador, nome, tamanho (9) e data (11): a data só entra se a linha inteira couber, para nunca quebrar.
   const showDate = inner(listWidth) >= 2 + nameWidth + 1 + 9 + 11
   const when = (id: string) => (showDate ? ` ${whenOf(id)}` : '')
-
-  // Uma opção de um run: miniatura e, embaixo, "chosen" (com o arquivo e o unchoose) quando já está no projeto, ou
-  // "save" quando não; open nas duas. O unchoose apaga um arquivo do projeto, então pede um segundo clique.
-  const option = (entry: GalleryEntry, variant: Variant, picture: Picture, side: number) => {
-    const chosen = entry.saved.find(item => item.variant === variant)
-    const isConfirming = chosen !== undefined && confirming === chosen.path
-    return (
-      <Box key={`choice-${entry.runDir}-${variant}`} flexDirection="column">
-        {view(picture, side, `thumb-${entry.runDir}-${variant}`, `${entry.name} ${variant}`)}
-        <Box flexDirection="row" columnGap={1}>
-          {chosen ? (
-            <Text>
-              <Text bold color="green">{`chosen ${variant}`}</Text>
-              <Text dimColor> · {fileName(chosen.path)}</Text>
-            </Text>
-          ) : (
-            <Button key={`keep-${entry.runDir}-${variant}`} variant="primary" onPress={() => void keepFromPane($, configured, entry.runDir, variant)}>
-              {`save ${variant}`}
-            </Button>
-          )}
-          <Button key={`view-${entry.runDir}-${variant}`} plain onPress={() => void openFromPane($, e.surface, chosen?.path ?? `${entry.runDir}/${finalFile(variant)}`)}>
-            open
-          </Button>
-        </Box>
-        {chosen && !isConfirming && (
-          <Button key={`unchoose-${entry.runDir}-${variant}`} plain onPress={() => void update($, confirmingAtom, () => chosen.path)}>
-            unchoose
-          </Button>
-        )}
-        {chosen && isConfirming && (
-          <Box flexDirection="row" columnGap={1}>
-            <Text color="red">{`delete ${fileName(chosen.path)}?`}</Text>
-            <Button key={`confirm-${entry.runDir}-${variant}`} onPress={() => void unchooseFromPane($, entry.runDir, chosen.path)}>
-              confirm
-            </Button>
-            <Button key={`cancel-${entry.runDir}-${variant}`} plain onPress={() => void update($, confirmingAtom, () => null)}>
-              cancel
-            </Button>
-          </Box>
-        )}
-      </Box>
-    )
-  }
-  const options = (entry: GalleryEntry) => (
-    <Box flexDirection="column" marginTop={1}>
-      {shown.length > 1 && <Text bold>options</Text>}
-      <Box flexDirection="row" flexWrap="wrap" columnGap={2} marginTop={1}>
-        {shown.map((variant, slot) => option(entry, variant, pictures[slot] ?? NO_PICTURE, sideFor(shown.length)))}
-      </Box>
-    </Box>
-  )
-  const sideFor = (count: number) => Math.max(8, Math.min(THUMB_SIDE, Math.floor((inner(detailWidth) - 2 * (count - 1)) / count)))
+  const optionColumns = Math.max(8, Math.floor((inner(detailWidth) - 2 * (shown.length - 1)) / Math.max(1, shown.length)))
+  const isApproximate = !kittyGraphics && !isBeside && !(await isTrueColor($))
 
   const list = (
     <Box key="list" flexDirection="column" width={listWidth} borderStyle="round" borderDimColor paddingX={1}>
-      {pending.length > 0 && <Text bold color="yellow">choose a variant</Text>}
+      {pending.length > 0 && <Text bold color="warning">choose a variant</Text>}
       {pending.map(entry => {
         const isOn = isSelected(detail, entry)
         return (
-          <Button key={`pending-${entry.runDir}`} plain onPress={() => void update($, selectedAtom, () => ({ runDir: entry.runDir, variant: 'a' as const }))}>
-            <Text bold={isOn}>{marker(isOn)}{entry.name.padEnd(nameWidth)}</Text> <Text dimColor>{`${entry.choices.length} options`.padEnd(9)}{when(entry.id)}</Text>
+          <Button key={`pending-${entry.runDir}`} plain onPress={() => update($, selectedAtom, () => ({ runDir: entry.runDir }))}>
+            <Text bold={isOn}>{marker(isOn)}{cell(entry.name, nameWidth)}</Text> <Text dimColor>{`${optionsOf(entry)}`.padEnd(9)}{when(entry.id)}</Text>
           </Button>
         )
       })}
@@ -368,64 +594,46 @@ async function galleryTree($: EngineInterface, e: RenderInput<'Pane' | 'CommandO
           {section.rows.map(({ entry, item }) => {
             const isOn = isSelected(detail, entry, item)
             return (
-              <Button
-                key={`open-${item.path}`}
-                plain
-                onPress={() => void update($, selectedAtom, () => ({ runDir: entry.runDir, variant: item.variant, path: item.path }))}
-              >
-                <Text bold={isOn}>{marker(isOn)}{fileName(item.path).padEnd(nameWidth)}</Text> <Text dimColor>{`${item.width}x${item.height}`.padEnd(9)}{when(entry.id)}</Text>
+              <Button key={`open-${item.path}`} plain onPress={() => update($, selectedAtom, () => ({ runDir: entry.runDir, path: item.path }))}>
+                <Text bold={isOn}>{marker(isOn)}{cell(fileName(item.path), nameWidth)}</Text> <Text dimColor>{`${item.width}x${item.height}`.padEnd(9)}{when(entry.id)}</Text>
               </Button>
             )
           })}
         </Box>
       ))}
-      {gallery.length === 0 && <Text dimColor>Nothing generated in this project yet.</Text>}
-    </Box>
-  )
-
-  const card = (
-    <Box key="detail" flexDirection="column" width={detailWidth} borderStyle="round" borderDimColor paddingX={1}>
-      {detail === undefined && <Text dimColor>Ask Claude for an asset; it shows up here.</Text>}
-      {detail?.kind === 'saved' && (
-        <Box flexDirection="column">
-          <Box flexDirection="row" columnGap={1}>
-            <Text bold>{fileName(detail.item.path)}</Text>
-            <Button key="open-selected" variant="primary" onPress={() => void openFromPane($, e.surface, detail.item.path)}>open</Button>
-          </Box>
-          <Text dimColor>
-            {detail.entry.kind} · {detail.item.width}x{detail.item.height} · {whenOf(detail.entry.id)} · {relativeTo(root, detail.item.path)}
-          </Text>
-          {options(detail.entry)}
-          {shown.length > 1 && <Text dimColor>saving another option adds a file next to it; nothing is replaced</Text>}
-        </Box>
-      )}
-      {detail?.kind === 'pending' && (
-        <Box flexDirection="column">
-          <Text bold>
-            {detail.entry.name} <Text dimColor>· choose one to save into the project</Text>
-          </Text>
-          {options(detail.entry)}
-        </Box>
-      )}
+      {everything.length === 0 && <Text dimColor>Nothing generated in this project yet.</Text>}
     </Box>
   )
 
   return (
     <Box flexDirection="column">
-      <Box flexDirection="row" justifyContent="space-between">
-        <Text>
-          <Text bold>game-art</Text>
-          <Text dimColor> · {root === '' ? 'no project' : fileName(root)} · {summaryOf(gallery)}</Text>
-        </Text>
-        <Button key="refresh" plain onPress={() => void refreshGallery($)}>refresh</Button>
-      </Box>
-      {jobs.length > 0 && <Text color="yellow">generating: {jobs.join(', ')}</Text>}
+      {header}
       <Box flexDirection={isWide ? 'row' : 'column-reverse'} columnGap={1} marginTop={1}>
         {list}
-        {card}
+        <Box key="detail" flexDirection="column" width={detailWidth} borderStyle="round" borderDimColor paddingX={1}>
+          {detail === undefined && <Text dimColor>Ask Claude for an asset; it shows up here.</Text>}
+          {detailText}
+          {detail && (
+            <Box flexDirection="row" flexWrap="wrap" alignItems="flex-end" columnGap={2} marginTop={1}>
+              {shown.map((variant, slot) => option(detail.entry, variant, pictures[slot] ?? {}, optionColumns))}
+            </Box>
+          )}
+          {detail && (
+            <Box flexDirection="row" columnGap={1} marginTop={1}>
+              {viewer === null ? (
+                <Button key="view-real" variant="primary" onPress={() => void viewFromPane($, configured, detail.entry, shown)}>
+                  {shown.length > 1 ? 'view the real images' : 'view the real image'}
+                </Button>
+              ) : (
+                <Text dimColor>{isBeside ? 'the real image is open beside; it follows what you pick here' : 'opening the real image beside...'}</Text>
+              )}
+            </Box>
+          )}
+          {saveHint}
+        </Box>
       </Box>
-      {approximate && detail !== undefined && (
-        <Text dimColor>approximate colours (terminal in 256 colours): open shows the real ones</Text>
+      {isApproximate && detail !== undefined && (
+        <Text dimColor>approximate colours (256-colour mode): open shows the real ones; for exact colours here, start Claude Code with COLORTERM=truecolor</Text>
       )}
     </Box>
   )
@@ -456,6 +664,8 @@ export const register: Register = (on, options) => {
     await reportInterruptedJobs($)
     await $.command.register({ name: COMMAND, description: 'Open the game-art panel: the generated assets of this project, to view and to pick variants' })
     await refreshGallery($)
+    // Um reload para o relógio; o visualizador que ficou aberto continua atendido.
+    if ((await read($, viewerAtom)) !== null) followViewer($, configured)
     if ((await read($, galleryAtom)).some(isPending)) showPane($)
     return next(e)
   })
@@ -470,12 +680,12 @@ export const register: Register = (on, options) => {
     return { text }
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => galleryTree($, e, configured, e.props.bodyColumns))
+  on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => galleryTree($, e, configured, e.props.bodyColumns, e.props.scroll?.bodyRows))
 
   // Só a resposta mais recente do /game-art sem painel vira a galeria; as anteriores, e qualquer uma depois que o
   // painel foi posto, ficam como o texto que são. A largura é a do viewport: o CommandOutput não informa a da coluna.
   on('ui.render', { component: 'CommandOutput', props: { command: COMMAND } }, async ($, e, next) =>
-    e.props.text === (await read($, inlineAtom)) ? galleryTree($, e, configured, e.viewport?.columns ?? INLINE_COLUMNS) : next(e),
+    e.props.text === (await read($, inlineAtom)) ? galleryTree($, e, configured, e.viewport?.columns ?? INLINE_COLUMNS, e.viewport?.rows) : next(e),
   )
 
   on('tool.call', { tool: INIT_STYLE_ID }, async ($, e) => {

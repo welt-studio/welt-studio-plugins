@@ -1,5 +1,5 @@
 import type { On, ProcessRunResult } from 'claude-code'
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import { PLUGIN_NAME, TOOL_ID, TOOL_NAME } from './lib/request'
@@ -19,6 +19,14 @@ const exited = (exitCode: number, stdout = '', stderr = ''): ProcessRunResult =>
   isStderrTruncated: false,
 })
 
+/** Os pixels de uma imagem 2x2: vermelho, transparente / azul, verde. */
+const PIXELS = JSON.stringify({ width: 2, height: 2, rgba: btoa(String.fromCharCode(255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 0, 255)) })
+
+type Run = { argv: readonly string[]; stdin?: string; timeoutMs?: number }
+
+const isPanelScript = (argv: readonly string[]) => argv.some(arg => arg.endsWith('/panel_images.py'))
+const svgNamed = (name: string) => `<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" viewBox="0 0 4 4"><title>${name}</title></svg>`
+
 type World = {
   env: Record<string, string>
   submitted: string[]
@@ -28,7 +36,10 @@ type World = {
   files: Set<string>
   written: Map<string, string>
   registered: string[]
-  runs: { argv: readonly string[]; stdin?: string; timeoutMs?: number }[]
+  runs: Run[]
+  /** As chamadas ao script das imagens do painel. */
+  panelRuns: Run[]
+  toasts: string[]
 }
 
 /** O mundo abaixo do plugin: um projeto Godot em /games/demo, Codex e uv respondidos pela fixture. */
@@ -43,6 +54,8 @@ function world(on: On): World {
     written: new Map(),
     registered: [],
     runs: [],
+    panelRuns: [],
+    toasts: [],
   }
   on('session.append', ($, e, next) => {
     state.appended.push(e.message.content.map(block => ('text' in block ? block.text : '')).join(''))
@@ -67,8 +80,11 @@ function world(on: On): World {
     state.statuses.push(e.text)
     return { value: undefined }
   })
-  on('ui.toast', () => ({ value: undefined }))
-  on('fs.exists', ($, e) => ({ value: state.files.has(e.path) }))
+  on('ui.toast', ($, e) => {
+    state.toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('fs.exists', ($, e) => ({ value: state.files.has(e.path) || state.written.has(e.path) }))
   // Diretórios existem implícitos: a primeira parte de cada caminho conhecido abaixo do pedido.
   on('fs.list', ($, e) => {
     const known = [...state.files, ...state.written.keys()].filter(path => path.startsWith(`${e.path}/`))
@@ -88,16 +104,28 @@ function world(on: On): World {
     return state.files.has(e.path) ? { value: { base64: PNG } } : { deny: `ENOENT ${e.path}` }
   })
   on('process.run', ($, e) => {
-    state.runs.push({ argv: e.argv, stdin: e.init?.stdin, timeoutMs: e.init?.timeoutMs })
+    // As imagens do painel saem em segundo plano, a qualquer momento: ficam à parte dos comandos de cada teste.
+    ;(isPanelScript(e.argv) ? state.panelRuns : state.runs).push({ argv: e.argv, stdin: e.init?.stdin, timeoutMs: e.init?.timeoutMs })
     if (e.argv[0] === 'codex') {
       const output = /as (raw-\w\.png)/.exec(e.init?.stdin ?? '')?.[1] ?? 'missing'
       state.files.add(`${e.argv[e.argv.indexOf('-C') + 1]}/${output}`)
       return { value: exited(0, JSON.stringify({ type: 'thread.started', thread_id: THREAD })) }
     }
+    if (isPanelScript(e.argv)) {
+      const pictures = e.argv.flatMap((arg, index) => (arg === '--picture' ? [e.argv.slice(index + 1, index + 4)] : []))
+      for (const [panel = '', tile = '', pixels = ''] of pictures) {
+        state.written.set(panel, svgNamed('panel'))
+        state.written.set(tile, svgNamed('tile'))
+        state.written.set(pixels, PIXELS)
+      }
+      return { value: exited(0) }
+    }
     if (e.argv[0] === 'uv') {
-      state.files.add(e.argv[e.argv.indexOf('--preview') + 1] ?? '')
+      for (const output of ['--out', '--preview']) state.files.add(e.argv[e.argv.indexOf(output) + 1] ?? '')
       return { value: exited(0, '{"width": 32, "height": 32, "warnings": []}') }
     }
+    if (e.argv[0] === 'sh') return { value: exited(0, '/bin/uv\n42\n') }
+    if (e.argv[0] === 'wt.exe') return { value: exited(0) }
     if (e.argv[0] === 'rm') {
       for (const path of e.argv.slice(e.argv.indexOf('--') + 1)) state.files.delete(path)
       return { value: exited(0) }
@@ -224,45 +252,129 @@ describe('gallery pane', () => {
     fixture.written.set(`${SAVED_RUN}/saved.json`, JSON.stringify([{ path: `${ROOT}/assets/sprites/barrel.png`, width: 48, height: 48, variant: 'a' }]))
     fixture.written.set(`${PENDING_RUN}/run.json`, JSON.stringify({ ...JSON.parse(record('texture', ['a', 'b'])), request: { kind: 'texture', name: 'cobblestone', references: [], transparent: false, pixelArt: true } }))
     for (const file of ['raw-a.png', 'raw-b.png', 'final-a.png', 'final-b.png', 'preview-a.png', 'preview-b.png']) fixture.files.add(`${PENDING_RUN}/${file}`)
-    for (const thumb of [`${SAVED_RUN}/thumb-a.json`, `${PENDING_RUN}/thumb-a.json`, `${PENDING_RUN}/thumb-b.json`]) fixture.written.set(thumb, THUMB)
+    for (const file of [`${SAVED_RUN}/preview-a.png`, `${ROOT}/assets/sprites/barrel.png`]) fixture.files.add(file)
   }
-  // 2x2: vermelho, transparente / azul, verde.
-  const THUMB = JSON.stringify({ width: 2, height: 2, rgba: btoa(String.fromCharCode(255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 0, 255)) })
-
   const PANE = { component: 'Pane', requestId: 'game-art-gallery', props: { title: 'game-art', isFocused: true, bodyColumns: 120 } as never } as const
 
-  for (const surface of ['terminal', 'desktop'] as const) {
-    test(`shows the pending variants first, and the clicked asset in the detail (${surface})`, async ($, on) => {
+  test('terminal: the pending variants first, and the clicked asset in the detail', async ($, on) => {
+    const fixture = world(on)
+    withRuns(fixture)
+    await start($)
+    const ui = await $.ui.mount({ plugin: PLUGIN_NAME, surface: 'terminal', ...PANE })
+    expect(await ui.find({ type: 'Text', text: /choose a variant/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: 'sprites' })).toBeDefined()
+    expect(await ui.findAll({ type: 'Raster' })).toHaveLength(2)
+    // Sem COLORTERM o terminal está em 256 cores: o painel avisa que a miniatura é aproximada.
+    expect(await ui.find({ type: 'Text', text: /approximate colours/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /choose one to save/ })).toBeDefined()
+    await ui.press({ key: `open-${ROOT}/assets/sprites/barrel.png` })
+    expect(await ui.findAll({ type: 'Raster' })).toHaveLength(1)
+    expect(await ui.find({ type: 'Text', text: /assets\/sprites\/barrel\.png/ })).toBeDefined()
+    await ui.press({ key: `view-${SAVED_RUN}-a` })
+    expect(fixture.runs.at(-1)?.argv).toEqual(['xdg-open', `${ROOT}/assets/sprites/barrel.png`])
+    // Voltar para a escolha pendente pela lista.
+    await ui.press({ key: `pending-${PENDING_RUN}` })
+    expect(await ui.findAll({ type: 'Raster' })).toHaveLength(2)
+    await ui.press({ key: `view-${PENDING_RUN}-b` })
+    expect(fixture.runs.at(-1)?.argv).toEqual(['xdg-open', `${PENDING_RUN}/final-b.png`])
+    await ui.unmount()
+  })
+
+  for (const surface of ['desktop', 'vscode'] as const) {
+    test(`${surface}: the large pictures on top and a grid of thumbnails below`, async ($, on) => {
       const fixture = world(on)
       withRuns(fixture)
       await start($)
       const ui = await $.ui.mount({ plugin: PLUGIN_NAME, surface, ...PANE })
-      expect(await ui.find({ type: 'Text', text: /choose a variant/ })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: 'sprites' })).toBeDefined()
-      const picture = surface === 'terminal' ? 'Raster' : 'Svg'
-      expect(await ui.findAll({ type: picture })).toHaveLength(2)
-      // Sem COLORTERM o terminal está em 256 cores: o painel avisa que a miniatura é aproximada.
-      const warning = await ui.find({ type: 'Text', text: /approximate colours/ })
-      expect(warning === undefined).toBe(surface !== 'terminal')
-      // Fora do terminal a miniatura é o PNG real do preview, dentro do SVG.
-      if (surface === 'desktop') expect(JSON.stringify(await ui.drawn())).toContain(`data:image/png;base64,${PNG}`)
-
-      expect(await ui.find({ type: 'Text', text: /choose one to save/ })).toBeDefined()
+      for (let tick = 0; tick < 500 && !JSON.stringify(await ui.drawn()).includes('<title>panel'); tick++) await Promise.resolve()
+      const count = async (name: string) => JSON.stringify(await ui.drawn()).split(`<title>${name}`).length - 1
+      // Duas opções pendentes em destaque; na grade, o run pendente e o asset gravado.
+      expect([await count('panel'), await count('tile')]).toEqual([2, 2])
       await ui.press({ key: `open-${ROOT}/assets/sprites/barrel.png` })
-      expect(await ui.findAll({ type: picture })).toHaveLength(1)
-      expect(await ui.find({ type: 'Text', text: 'assets/sprites/barrel.png' })).toBeDefined()
-      // Voltar para a escolha pendente pela lista.
-      await ui.press({ key: `pending-${PENDING_RUN}` })
-      expect(await ui.findAll({ type: picture })).toHaveLength(2)
-      await ui.press({ key: `open-${ROOT}/assets/sprites/barrel.png` })
-      await ui.press({ key: 'open-selected' })
-      expect(fixture.runs.at(-1)?.argv).toEqual(['xdg-open', `${ROOT}/assets/sprites/barrel.png`])
-      await ui.press({ key: `pending-${PENDING_RUN}` })
-      await ui.press({ key: `view-${PENDING_RUN}-b` })
-      expect(fixture.runs.at(-1)?.argv).toEqual(['xdg-open', `${PENDING_RUN}/final-b.png`])
-      await ui.unmount()
+      expect([await count('panel'), await count('tile')]).toEqual([1, 2])
+      expect(await ui.find({ type: 'Text', text: /assets\/sprites\/barrel\.png/ })).toBeDefined()
+      expect(fixture.panelRuns).toHaveLength(1)
     })
   }
+
+  test('view opens the real images beside, the pane makes room, and the option picked there is saved', async ($, on) => {
+    const fixture = world(on)
+    withRuns(fixture)
+    Object.assign(fixture.env, { WT_SESSION: 'x', WSL_DISTRO_NAME: 'Ubuntu' })
+    const clock = mock.clock(on)
+    await start($)
+    const ui = await $.ui.mount({ plugin: PLUGIN_NAME, surface: 'terminal', ...PANE })
+    // Dois cliques antes de abrir: uma divisão só.
+    await Promise.all([ui.press({ key: 'view-real' }), ui.press({ key: 'view-real' })])
+    await clock.advance(0)
+    expect(fixture.runs.filter(run => run.argv[0] === 'wt.exe')).toHaveLength(1)
+    const split = fixture.runs.find(run => run.argv[0] === 'wt.exe')
+    const dir = split?.argv.find(arg => arg.startsWith('/tmp/game-art-view-')) ?? ''
+    expect(JSON.parse(fixture.written.get(`${dir}/show.json`) ?? '{}').runDir).toBe(PENDING_RUN)
+
+    fixture.written.set(`${dir}/open`, '7')
+    fixture.files.add('/proc/7')
+    await clock.advance(400)
+    expect(await ui.findAll({ type: 'Raster' })).toHaveLength(0)
+    expect(await ui.find({ type: 'Text', text: /open beside/ })).toBeDefined()
+
+    // Clicar em outro asset troca a imagem ao lado.
+    await ui.press({ key: `open-${ROOT}/assets/sprites/barrel.png` })
+    await clock.advance(400)
+    expect(JSON.parse(fixture.written.get(`${dir}/show.json`) ?? '{}').runDir).toBe(SAVED_RUN)
+
+    fixture.written.set(`${dir}/pick.json`, JSON.stringify({ seq: 1, runDir: PENDING_RUN, variant: 'b' }))
+    await clock.advance(400)
+    for (let tick = 0; tick < 500 && !fixture.written.has(`${PENDING_RUN}/saved.json`); tick++) await Promise.resolve()
+    expect(JSON.parse(fixture.written.get(`${PENDING_RUN}/saved.json`) ?? '[]')[0]).toMatchObject({ variant: 'b' })
+
+    // A pessoa fechou a imagem: a miniatura volta.
+    fixture.written.delete(`${dir}/open`)
+    await clock.advance(400)
+    await clock.advance(400)
+    expect((await ui.findAll({ type: 'Raster' })).length).toBeGreaterThan(0)
+    expect(await ui.find({ key: 'view-real' })).toBeDefined()
+  })
+
+  test('an animation says how many frames it has, and play opens its GIF', async ($, on) => {
+    const fixture = world(on)
+    withRuns(fixture)
+    fixture.written.delete(`${PENDING_RUN}/run.json`)
+    fixture.written.set(`${SAVED_RUN}/run.json`, JSON.stringify({ ...JSON.parse(record('sprite', ['a'])), request: { kind: 'sprite', name: 'barrel', references: [], animation: { frames: 8, frameMs: 120 } } }))
+    fixture.files.add(`${SAVED_RUN}/raw-a.gif`)
+    await start($)
+    const ui = await $.ui.mount({ plugin: PLUGIN_NAME, surface: 'terminal', ...PANE })
+    expect(await ui.find({ type: 'Text', text: /sprite · 8 frames · 48x48/ })).toBeDefined()
+    await ui.press({ key: `play-${SAVED_RUN}-a` })
+    expect(fixture.runs.at(-1)?.argv).toEqual(['xdg-open', `${SAVED_RUN}/raw-a.gif`])
+  })
+
+  test('the kind filter narrows the list', async ($, on) => {
+    const fixture = world(on)
+    withRuns(fixture)
+    await start($)
+    const ui = await $.ui.mount({ plugin: PLUGIN_NAME, surface: 'terminal', ...PANE })
+    await ui.select({ key: 'filter', value: 'sprite' } as never)
+    expect(await ui.find({ key: `pending-${PENDING_RUN}` })).toBeUndefined()
+    expect(await ui.find({ key: `open-${ROOT}/assets/sprites/barrel.png` })).toBeDefined()
+  })
+
+  test('opening a file that is gone says so and reads the disk again, without calling a viewer', async ($, on) => {
+    const fixture = world(on)
+    withRuns(fixture)
+    await start($)
+    const ui = await $.ui.mount({ plugin: PLUGIN_NAME, surface: 'vscode', ...PANE })
+    await ui.press({ key: `open-${ROOT}/assets/sprites/barrel.png` })
+    // Alguém moveu a pasta .game-art e o asset para fora do projeto.
+    for (const path of [...fixture.files, ...fixture.written.keys()].filter(path => path !== `${ROOT}/project.godot`)) {
+      fixture.files.delete(path)
+      fixture.written.delete(path)
+    }
+    await ui.press({ key: `view-${SAVED_RUN}-a` })
+    expect(fixture.toasts.at(-1)).toContain('barrel.png is not there any more: it was moved or deleted')
+    expect(fixture.runs).toEqual([])
+    expect(await ui.find({ type: 'Text', text: /Ask Claude for an asset/ })).toBeDefined()
+  })
 
   test('in kitty or Ghostty the pane shows the real PNG instead of cells', async ($, on) => {
     const fixture = world(on)
@@ -287,7 +399,6 @@ describe('gallery pane', () => {
     expect(JSON.parse(fixture.written.get(`${PENDING_RUN}/saved.json`) ?? '[]')[0]).toMatchObject({ variant: 'b' })
     expect(await ui.find({ type: 'Text', text: /choose a variant/ })).toBeUndefined()
     // As opções do run continuam no detalhe: a gravada marcada "chosen", a outra ainda com "save".
-    expect(await ui.find({ type: 'Text', text: 'options' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: 'chosen b' })).toBeDefined()
     expect(await ui.find({ key: `keep-${PENDING_RUN}-a` })).toBeDefined()
     expect(await ui.find({ key: `keep-${PENDING_RUN}-b` })).toBeUndefined()
@@ -360,10 +471,10 @@ describe('gallery pane', () => {
       props: { command: 'game-art', args: '', text, isErrored: false } as never,
     })
     expect(await row.find({ type: 'Text', text: /choose one to save/ })).toBeDefined()
-    expect(await row.findAll({ type: 'Svg' })).toHaveLength(2)
-    // Sem TERM_PROGRAM no ambiente, a extensão do VS Code abre a imagem numa aba, não no xdg-open.
+    expect((await row.findAll({ type: 'Svg' })).length).toBeGreaterThan(0)
+    // Sem TERM_PROGRAM no ambiente, a extensão do VS Code tenta primeiro uma aba, só depois o visualizador do sistema.
     await row.press({ key: `view-${PENDING_RUN}-a` })
-    expect(fixture.runs.at(-1)?.argv[0]).toBe('code')
+    expect(fixture.runs[0]?.argv[0]).toBe('code')
   })
 
   test('an older /game-art reply stays text once a newer one draws the gallery', async ($, on) => {

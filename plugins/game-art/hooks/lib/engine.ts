@@ -36,6 +36,11 @@ export function joinPath(...parts: readonly string[]): string {
     .join('/')
 }
 
+/** `path` como está quando já é absoluto; senão, a partir de `base`. */
+export function absolute(base: string, path: string): string {
+  return path.startsWith('/') ? path : joinPath(base, path)
+}
+
 async function engineAt(host: Host, dir: string): Promise<Engine | undefined> {
   if (await host.exists(joinPath(dir, 'project.godot'))) return 'godot'
   if ((await host.list(dir)).some(name => name.endsWith('.uproject'))) return 'unreal'
@@ -50,6 +55,27 @@ export async function findProject(host: Host, cwd: string): Promise<Project> {
     if (engine) return { engine, root: dir }
   }
   return { engine: 'none', root: cwd }
+}
+
+/** A folha de uma animação: células iguais, da esquerda para a direita e de cima para baixo. */
+export type Sheet = { frames: number; columns: number; rows: number; frameWidth: number; frameHeight: number; frameMs: number }
+
+export const fpsOf = (sheet: Sheet): number => Math.round(10000 / sheet.frameMs) / 10
+
+/** Como transformar a folha em animação na engine. */
+export function sheetNote(engine: Engine, sheet: Sheet): string {
+  const { frames, columns, rows, frameWidth, frameHeight } = sheet
+  const fps = fpsOf(sheet)
+  switch (engine) {
+    case 'godot':
+      return `Animate it with an AnimatedSprite2D: in SpriteFrames, Add frames from sprite sheet with ${columns} horizontal and ${rows} vertical, take the first ${frames} frames, ${fps} FPS, loop on. Or a Sprite2D with hframes=${columns} and vframes=${rows}, animating frame from 0 to ${frames - 1}.`
+    case 'unity':
+      return `Animate it: Sprite Mode Multiple, Sprite Editor > Slice > Grid By Cell Size ${frameWidth}x${frameHeight} (${frames} sprites), then drag them into the scene to create the clip at ${fps} samples per second.`
+    case 'unreal':
+      return `Animate it with Paper2D: Extract Sprites from the texture in Grid mode with cells of ${frameWidth}x${frameHeight}, then make a Flipbook with the first ${frames} at ${fps} frames per second.`
+    case 'none':
+      return `Play the first ${frames} cells of ${frameWidth}x${frameHeight} in order at ${fps} frames per second.`
+  }
 }
 
 /** O que fazer na engine depois que o PNG chega. */

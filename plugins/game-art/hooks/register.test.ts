@@ -408,7 +408,7 @@ describe('gallery pane', () => {
     expect(await ui.find({ type: 'Text', text: 'textures' })).toBeDefined()
   })
 
-  test('the pane opens by itself when there is something to check', async ($, on) => {
+  test('the pane opens by itself after a generation, and never just because a session started', async ($, on) => {
     const fixture = world(on)
     const opened: string[] = []
     on('ui.open', ($, e) => {
@@ -420,11 +420,11 @@ describe('gallery pane', () => {
     await $.tool.call({ tool: TOOL_ID, prompt: 'a red potion', name: 'potion', kind: 'icon' })
     expect(opened).toEqual(['game-art-gallery'])
 
-    // Variações pendentes de outra sessão: o painel abre já no início.
+    // Variações pendentes de outra sessão esperam o /game-art.
     withRuns(fixture)
     opened.length = 0
     await start($)
-    expect(opened).toEqual(['game-art-gallery'])
+    expect(opened).toEqual([])
   })
 
   test('unchoose asks first, then takes the file (and the engine sidecar) out of the project', async ($, on) => {

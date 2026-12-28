@@ -12,7 +12,7 @@ Gera assets de jogo pelo gerador de imagens do Codex CLI e os salva prontos no p
 
 ## Painel `/game-art`
 
-O painel abre sozinho quando há imagem para conferir: depois de cada geração e gravação, e no início da sessão se houver variações pendentes. Aberto assim, ele só se encaixa como barra lateral num terminal largo, a partir de 144 colunas. O comando `/game-art` abre um painel com os assets do projeto, lidos dos runs em `.game-art/runs/`. O painel sobrevive entre sessões.
+O painel abre sozinho só depois de cada geração e gravação, quando há imagem nova para conferir. Aberto assim, ele só se encaixa como barra lateral num terminal largo, a partir de 144 colunas. Variações pendentes de outra sessão esperam o `/game-art`. O comando `/game-art` abre um painel com os assets do projeto, lidos dos runs em `.game-art/runs/`. O painel sobrevive entre sessões.
 
 - **Sem painel lateral:** onde o painel não pode ser posto, como na extensão do VS Code, o `/game-art` diz o motivo e desenha a galeria na própria resposta, na conversa, com os mesmos botões e miniaturas. Só a resposta mais recente fica viva; as anteriores voltam a ser texto. O painel continua aberto à espera e aparece quando uma superfície que põe painéis se conectar.
 - **Layout fora do terminal** (VS Code, desktop): a imagem selecionada em destaque e, abaixo, a grade de miniaturas. Mostra as 12 primeiras; **show all** mostra o resto.

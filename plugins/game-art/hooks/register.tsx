@@ -167,7 +167,8 @@ async function drawGallery($: EngineInterface, entries: GameArtGalleryEntry[]): 
 }
 
 /**
- * Mostra o painel quando há imagem para conferir. Aberto sem o usuário pedir, o engine só o encaixa como barra
+ * Mostra o painel depois de uma geração ou gravação, quando há imagem nova para conferir; nunca só porque a sessão
+ * começou. Aberto sem o usuário pedir, o engine só o encaixa como barra
  * lateral num terminal largo; num estreito ele espera, e o /game-art abre na hora.
  */
 function showPane($: EngineInterface): void {
@@ -666,7 +667,6 @@ export const register: Register = (on, options) => {
     await refreshGallery($)
     // Um reload para o relógio; o visualizador que ficou aberto continua atendido.
     if ((await read($, viewerAtom)) !== null) followViewer($, configured)
-    if ((await read($, galleryAtom)).some(isPending)) showPane($)
     return next(e)
   })
 

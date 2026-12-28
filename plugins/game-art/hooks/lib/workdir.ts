@@ -2,6 +2,7 @@
 
 import { joinPath } from './engine'
 import type { Host } from './host'
+import { KIND_SPECS } from './kinds'
 
 export const WORKDIR = '.game-art'
 export const RUNS_DIR = 'runs'
@@ -16,17 +17,42 @@ export const PROMPT_FILE = 'prompt.txt'
 export const VARIANTS = ['a', 'b', 'c'] as const
 export type Variant = (typeof VARIANTS)[number]
 
+export function isVariant(value: unknown): value is Variant {
+  return typeof value === 'string' && (VARIANTS as readonly string[]).includes(value)
+}
+
 /** Por variação: o bruto do Codex, os eventos dele, a miniatura que o modelo vê e, com várias, a versão processada. */
-export const rawFile = (variant: Variant) => `raw-${variant}.png`
+export const rawFile = (variant: Variant, isAnimated = false) => `raw-${variant}.${isAnimated ? 'gif' : 'png'}`
+/** De uma animação: os quadros em grade, a versão que o Codex redesenhou dela, e os quadros prontos em movimento. */
+export const motionFile = (variant: Variant) => `motion-${variant}.png`
+export const redrawnFile = (variant: Variant) => `redrawn-${variant}.png`
+/** Por que o redesenho não saiu: com ele, valem os quadros do GIF. */
+export const redrawErrorFile = (variant: Variant) => `redraw-error-${variant}.txt`
+export const redrawEventsFile = (variant: Variant) => `codex-redraw-${variant}.jsonl`
+/** O primeiro quadro pronto, no tamanho real. */
+export const stillFile = (variant: Variant) => `still-${variant}.png`
+/** A imagem de uma variação num quadro só: o preview de uma animação é a grade de todos. */
+export const singlePictureFile = (variant: Variant, isAnimated: boolean) => (isAnimated ? stillFile(variant) : previewFile(variant))
+export const movingFile = (variant: Variant) => `moving-${variant}.webp`
 export const eventsFile = (variant: Variant) => `codex-${variant}.jsonl`
 export const previewFile = (variant: Variant) => `preview-${variant}.png`
 export const finalFile = (variant: Variant) => `final-${variant}.png`
-/** Os pixels da miniatura do painel. */
-export const thumbFile = (variant: Variant) => `thumb-${variant}.json`
+/** Os pixels que o painel desenha em células, no terminal. */
+export const pixelsFile = (variant: Variant) => `pixels-${variant}.json`
 
-/** Criados uma vez, nunca sobrescritos: o git ignora os runs; o Godot não importa nada da pasta. */
+/** O que o painel mostra fora do terminal: a imagem em destaque e a miniatura da grade. */
+export const panelFile = (variant: Variant) => `panel-${variant}.svg`
+export const tileFile = (variant: Variant) => `cover-${variant}.svg`
+
+/** O .gitignore que as versões até a 0.3.0 criavam: ainda intocado, é trocado pelo atual. */
+const OLD_GITIGNORE = `${RUNS_DIR}/\n`
+
+/**
+ * Criados uma vez, e nunca sobrescritos se alguém os editou: o git ignora os runs e os concepts gravados na pasta; o
+ * Godot não importa nada dela.
+ */
 const MARKERS: Record<string, string> = {
-  '.gitignore': `${RUNS_DIR}/\n`,
+  '.gitignore': `${RUNS_DIR}/\n${KIND_SPECS.concept.folder}/\n`,
   '.gdignore': '',
 }
 
@@ -38,7 +64,8 @@ export async function ensureWorkdir(host: Host, projectRoot: string): Promise<vo
   const dir = workdirOf(projectRoot)
   for (const [file, text] of Object.entries(MARKERS)) {
     const path = joinPath(dir, file)
-    if (!(await host.exists(path))) await host.writeText(path, text)
+    const isOutdated = file === '.gitignore' && (await host.readText(path)) === OLD_GITIGNORE
+    if (isOutdated || !(await host.exists(path))) await host.writeText(path, text)
   }
 }
 

@@ -1,7 +1,7 @@
 // A tool keep_variant: grava no projeto a variação escolhida de um run com várias.
 
 import { optionalBoolean, optionalString, toolId } from './request'
-import { VARIANTS } from './workdir'
+import { isVariant, VARIANTS } from './workdir'
 import type { Variant } from './workdir'
 
 export const KEEP_NAME = 'keep_variant'
@@ -25,10 +25,6 @@ export const KEEP_SCHEMA = {
 } as const
 
 export type KeepInput = { run: string; variant: Variant; dest?: string; open: boolean }
-
-function isVariant(value: unknown): value is Variant {
-  return typeof value === 'string' && (VARIANTS as readonly string[]).includes(value)
-}
 
 export function parseKeep(input: Record<string, unknown>): KeepInput {
   const run = optionalString(input.run, 'run')

@@ -1,10 +1,11 @@
 // O guia de estilo do projeto em .game-art/style.json: leitura estrita (um erro de digitação não some em silêncio) e a tool init_style.
 
-import { findProject, joinPath } from './engine'
+import { absolute, findProject, joinPath } from './engine'
+import { messageOf } from './host'
 import type { Host } from './host'
 import { KINDS } from './kinds'
 import type { Kind } from './kinds'
-import { isKind, optionalBoolean, optionalPaths, optionalString, side, toolId } from './request'
+import { isKind, MAX_REFERENCES, optionalBoolean, optionalPaths, optionalString, side, toolId } from './request'
 import type { Size, StyleGuide } from './request'
 import { ensureWorkdir, STYLE_FILE, workdirOf } from './workdir'
 
@@ -21,7 +22,7 @@ export const INIT_STYLE_SCHEMA = {
   properties: {
     style: { type: 'string', description: 'Art direction for every asset, e.g. "16-bit pixel art, 1px dark outline, muted earthy palette".' },
     pixelArt: { type: 'boolean', description: 'Whether the project is pixel art.' },
-    references: { type: 'array', items: { type: 'string' }, description: 'Reference images, relative to the project root (or absolute).' },
+    references: { type: 'array', items: { type: 'string' }, maxItems: MAX_REFERENCES, description: 'Reference images, relative to the project root (or absolute).' },
     sizes: {
       type: 'object',
       description: 'Default final size per kind, e.g. { "sprite": [64, 64], "icon": [32, 32] }.',
@@ -76,12 +77,12 @@ export async function loadStyle(host: Host, projectRoot: string): Promise<StyleG
   try {
     parsed = JSON.parse(text)
   } catch (error) {
-    throw new Error(`${path} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`${path} is not valid JSON: ${messageOf(error)}`)
   }
   try {
     return parseStyle(parsed)
   } catch (error) {
-    throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`${path}: ${messageOf(error)}`)
   }
 }
 
@@ -100,7 +101,7 @@ export async function initStyle(host: Host, cwd: string, input: Record<string, u
     optionalBoolean(overwrite, 'overwrite')
     guide = parseStyle(fields)
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    return { ok: false, error: messageOf(error) }
   }
   const project = await findProject(host, cwd)
   const path = stylePath(project.root)
@@ -108,8 +109,8 @@ export async function initStyle(host: Host, cwd: string, input: Record<string, u
     return { ok: false, error: `${path} already exists; pass overwrite: true to replace it` }
   }
   for (const reference of guide.references ?? []) {
-    const absolute = reference.startsWith('/') ? reference : joinPath(project.root, reference)
-    if (!(await host.exists(absolute))) return { ok: false, error: `reference image not found: ${absolute}` }
+    const path = absolute(project.root, reference)
+    if (!(await host.exists(path))) return { ok: false, error: `reference image not found: ${path}` }
   }
   await ensureWorkdir(host, project.root)
   const text = serialize(guide)

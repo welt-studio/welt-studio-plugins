@@ -9,7 +9,6 @@ Run with `uv run scripts/test_process_image.py`.
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import io
 import json
@@ -130,20 +129,6 @@ class Preview(unittest.TestCase):
 
     def test_large_images_shrink_to_the_limit(self) -> None:
         self.assertEqual(process_image.preview(Image.new("RGB", (1254, 627)), pixel_art=False).size, (512, 256))
-
-
-class Thumb(unittest.TestCase):
-    def test_small_pixel_art_keeps_every_pixel(self) -> None:
-        image = Image.new("RGBA", (2, 1), (255, 0, 0, 255))
-        image.putpixel((1, 0), (0, 0, 0, 0))
-        thumb = json.loads(process_image.thumb_json(image, 32, pixel_art=True))
-        self.assertEqual((thumb["width"], thumb["height"]), (2, 1))
-        self.assertEqual(list(base64.b64decode(thumb["rgba"])), [255, 0, 0, 255, 0, 0, 0, 0])
-
-    def test_large_images_shrink_to_the_side(self) -> None:
-        thumb = json.loads(process_image.thumb_json(Image.new("RGB", (256, 128), FIGURE), 32, pixel_art=False))
-        self.assertEqual((thumb["width"], thumb["height"]), (32, 16))
-        self.assertEqual(len(base64.b64decode(thumb["rgba"])), 32 * 16 * 4)
 
 
 class Main(unittest.TestCase):

@@ -6,11 +6,14 @@ import type { AssetSettings } from './lib/asset'
 import { buildPrompt, codexArgv, codexSaid, threadIdOf } from './lib/codex'
 import { findProject } from './lib/engine'
 import type { Host, RunOptions, RunResult } from './lib/host'
-import { openerFor, openImage, reportBlocks } from './lib/preview'
+import { openersFor, openImage, reportBlocks } from './lib/preview'
 import { parseInput, resolveRequest } from './lib/request'
 import { unchoose } from './lib/gallery'
-import { detailOf, relativeTo, savedByKind, summaryOf } from './lib/panel'
-import { fitThumb, parseThumb, rasterOf, svgOf, svgWithPng, SVG_SOURCE_LIMIT } from './lib/thumb'
+import { cell, detailOf, filterKind, kindsIn, optionsOf, relativeTo, savedByKind, shownOf, summaryOf, tileName, tilesOf } from './lib/panel'
+import { makePanelImages } from './lib/pictures'
+import { openBeside, showOf, syncViewer, viewOver } from './lib/viewer'
+import { parsePixels, PIXELS_SIDE, rasterOf, SVG_SOURCE_LIMIT } from './lib/raster'
+import type { Cells, Pixels } from './lib/raster'
 import { initStyle, loadStyle } from './lib/style'
 
 const THREAD = '01a1262e-2137-7133-b979-7667e6d96566'
@@ -84,6 +87,17 @@ describe('request', () => {
     expect(request({ kind: 'texture', transparent: true }).transparent).toBe(true)
   })
 
+  test('an animation takes the defaults, and refuses textures and counts the generator does not make', () => {
+    expect(request({ animation: {} }).animation).toEqual({ frames: 8, frameMs: 120, refine: false })
+    expect(request({ animation: { frames: 4, frameMs: 200 } }).animation).toEqual({ frames: 4, frameMs: 200, refine: false })
+    expect(request({ animation: { refine: true }, references: ['a.png'] }).animation?.refine).toBe(true)
+    expect(request({ animation: { refine: true }, references: ['a.png'], pixelArt: true }).animation?.refine).toBe(false)
+    expect(() => request({ animation: { frames: 17 } })).toThrow('animation.frames must be an integer from 2 to 16')
+    expect(() => request({ animation: { frameMs: 5 } })).toThrow('animation.frameMs')
+    expect(() => request({ animation: true })).toThrow('must be an object')
+    expect(() => request({ kind: 'texture', animation: {} })).toThrow('does not work with kind texture')
+  })
+
   test('rejects bad names, kinds and half sizes', () => {
     expect(() => request({ name: '../hero' })).toThrow('name')
     expect(() => request({ kind: 'model' })).toThrow('kind')
@@ -117,7 +131,7 @@ describe('codex', () => {
   })
 
   test('the prompt goes through stdin, before the -i references; no session rollout is kept', () => {
-    expect(codexArgv(RUN, ['/ref/a.png', '/ref/b.png'], 'gpt-x')).toEqual([
+    expect(codexArgv(RUN, { references: ['/ref/a.png', '/ref/b.png'] }, 'gpt-x')).toEqual([
       'codex', 'exec', '--skip-git-repo-check', '--ephemeral', '--json', '-s', 'workspace-write', '-C', RUN, '-m', 'gpt-x', '-', '-i', '/ref/a.png', '-i', '/ref/b.png',
     ])
   })
@@ -127,12 +141,89 @@ describe('codex', () => {
     expect(threadIdOf(JSON.stringify({ type: 'thread.started', thread_id: '../../etc' }))).toBeUndefined()
     expect(threadIdOf('not json')).toBeUndefined()
     expect(codexSaid(`${CODEX_EVENTS}\n${JSON.stringify({ type: 'error', message: 'quota exceeded' })}`)).toEqual(['Saved raw.png', 'quota exceeded'])
+    const items = [{ type: 'error', message: 'stream lost' }, { type: 'error', message: 'old config', severity: 'warning' }]
+    expect(codexSaid(items.map(item => JSON.stringify({ type: 'item.completed', item })).join('\n'))).toEqual(['stream lost'])
+  })
+})
+
+describe('animation', () => {
+  const SHEET = { frames: 8, columns: 8, rows: 1, frameWidth: 64, frameHeight: 64, frameMs: 120 }
+  const animated = (argv: readonly string[], files: Set<string>, options?: RunOptions): RunResult => {
+    if (argv[0] === 'codex') files.add(`${argv[argv.indexOf('-C') + 1]}/${/as (raw-\w\.gif)/.exec(options?.stdin ?? '')?.[1]}`)
+    return argv[0] === 'uv' ? ok(JSON.stringify({ width: 512, height: 64, warnings: [], animation: SHEET })) : happyPath(argv, files, options)
+  }
+
+  test('asks Codex for a transparent GIF, saves the sheet and says how to play it in the engine', async () => {
+    const host = fakeHost(['/games/demo/project.godot'], animated)
+    const outcome = await generateAsset(host, SETTINGS, input({ animation: {}, pixelArt: true, width: 64, height: 64 }))
+    const codex = host.calls.find(call => call.argv[0] === 'codex')
+    expect(codex?.argv.join(' ')).toContain('--enable image_generation_animation')
+    expect(codex?.options?.stdin).toContain('{"frame_count": 8, "frame_duration_ms": 120}')
+    // O GIF tem transparência própria: nem a pixel art precisa do magenta.
+    expect(codex?.options?.stdin).toContain('transparent_background set to true')
+    const script = host.calls.find(call => call.argv[0] === 'uv')?.argv.join(' ')
+    expect(script).toContain(`process_animation.py --input ${RUN}/raw-a.gif --out /games/demo/assets/sprites/hero.png`)
+    expect(script).toContain(`--expect-alpha --trim --fit 64x64 --fit-mode contain --nearest --moving ${RUN}/moving-a.webp --still ${RUN}/still-a.png --frames 8`)
+    const text = formatReport(saved(outcome) as AssetReport)
+    expect(text).toContain('Sprite sheet: 8 frames of 64x64, 8 columns x 1 rows, 120 ms each (8.3 fps).')
+    expect(text).toContain(`${RUN}/raw-a.gif`)
+    expect(text).toContain('hframes=8 and vframes=1')
+  })
+
+  test('a still image never turns the experimental feature on', () => {
+    expect(codexArgv(RUN, request({}), '')).not.toContain('--enable')
+  })
+
+  test('the panel draws the movement, from the GIF', async () => {
+    const entry = { name: 'hero', kind: 'sprite' as const, runDir: RUN, id: '20261010-112005', frames: 8, saved: [{ path: '/p/hero.png', width: 512, height: 64, variant: 'a' as const }], choices: [] }
+    const host = fakeHost([`${RUN}/moving-a.webp`, `${RUN}/preview-a.png`], () => ok())
+    await makePanelImages(host, '/plugin', [entry], async () => {})
+    expect(host.calls[0]?.argv.slice(-2)).toEqual([`${RUN}/moving-a.webp`, `${RUN}/still-a.png`])
+  })
+
+  const refining = (redraws: boolean) => (argv: readonly string[], files: Set<string>, options?: RunOptions): RunResult => {
+    if (argv.some(arg => arg.endsWith('motion_sheet.py'))) return ok('{"frames": 7, "columns": 4, "rows": 2, "width": 1760, "height": 880}\n')
+    if (argv[0] === 'codex' && redraws && options?.stdin?.includes('redrawn-a.png')) files.add(`${RUN}/redrawn-a.png`)
+    return animated(argv, files, options)
+  }
+
+  test('refine requires the still art, and leaves room for the strip of frames', () => {
+    expect(() => request({ animation: { refine: true } })).toThrow('animation.refine needs references')
+    expect(() => request({ animation: { refine: true }, references: [] })).toThrow('animation.refine needs references')
+    expect(() => request({ animation: { refine: true }, references: ['1', '2', '3', '4', '5'] })).toThrow('at most 4 references')
+    // Em pixel art o refine nem roda, então não exige nada, também quando quem diz isso é o guia.
+    expect(request({ animation: { refine: true }, pixelArt: true }).animation?.refine).toBe(false)
+    expect(resolveRequest(input({ animation: { refine: true } }), { pixelArt: true }, '/s', '/p').animation?.refine).toBe(false)
+  })
+
+  test('refine asks for the frames again from their grid and the still art, and processes the redrawn ones', async () => {
+    const references = ['1', '2', '3', '4'].map(name => `/ref/${name}.png`)
+    const host = fakeHost(['/games/demo/project.godot', ...references], refining(true))
+    const outcome = await generateAsset(host, SETTINGS, input({ animation: { refine: true }, references }))
+    const second = host.calls.filter(call => call.argv[0] === 'codex')[1]
+    expect(second?.argv).not.toContain('--enable')
+    expect(second?.argv.filter(arg => arg.endsWith('.png'))).toEqual([`${RUN}/motion-a.png`, ...references])
+    expect(second?.options?.stdin).toContain('finished art of the subject: the target')
+    expect(second?.options?.stdin).toContain('7 animation frames in a grid of 4 columns by 2 rows')
+    expect(second?.options?.stdin).toContain('aspect ratio 2:1')
+    expect(host.calls.findLast(call => call.argv[0] === 'uv')?.argv.join(' ')).toContain(`--redrawn ${RUN}/redrawn-a.png`)
+    expect(saved(outcome)?.warnings).toEqual([])
+  })
+
+  test('a redraw that does not come out keeps the GIF frames and says so', async () => {
+    const host = fakeHost(['/games/demo/project.godot', '/ref/a.png'], refining(false))
+    const outcome = await generateAsset(host, SETTINGS, input({ animation: { refine: true }, references: ['/ref/a.png'] }))
+    expect(host.calls.findLast(call => call.argv[0] === 'uv')?.argv).not.toContain('--redrawn')
+    expect(saved(outcome)?.warnings[0]).toContain('did not come out')
+    // O motivo vai no aviso, e fica no run para o keep_variant.
+    expect(saved(outcome)?.warnings[0]).toContain('Codex did not produce redrawn-a.png')
+    expect(host.written.get(`${RUN}/redraw-error-a.txt`)).toContain('Codex did not produce redrawn-a.png')
   })
 })
 
 describe('processing', () => {
   test('pixel art keys the chroma, trims and scales with nearest neighbour', () => {
-    const argv = processArgv('/plugin', request({ pixelArt: true, width: 32, height: 48 }), '/in.png', '/out.png', '/preview.png', '/thumb.json')
+    const argv = processArgv('/plugin', request({ pixelArt: true, width: 32, height: 48 }), '/in.png', '/out.png', '/preview.png')
     expect(argv.slice(0, 4)).toEqual(['uv', 'run', '--quiet', '/plugin/scripts/process_image.py'])
     expect(argv).toContain('--key')
     expect(argv).toContain('--trim')
@@ -141,13 +232,13 @@ describe('processing', () => {
   })
 
   test('a sized texture stretches, so cropping never breaks the seam', () => {
-    const argv = processArgv('/plugin', request({ kind: 'texture', width: 256, height: 128 }), '/in.png', '/out.png', '/preview.png', '/thumb.json')
+    const argv = processArgv('/plugin', request({ kind: 'texture', width: 256, height: 128 }), '/in.png', '/out.png', '/preview.png')
     expect(argv.join(' ')).toContain('--seamless --fit 256x128 --fit-mode stretch')
-    expect(processArgv('/plugin', request({ kind: 'sprite' }), '/in.png', '/out.png', '/preview.png', '/thumb.json')).not.toContain('--seamless')
+    expect(processArgv('/plugin', request({ kind: 'sprite' }), '/in.png', '/out.png', '/preview.png')).not.toContain('--seamless')
   })
 
   test('a texture without a size rounds to a power of two and is never keyed', () => {
-    const argv = processArgv('/plugin', request({ kind: 'texture' }), '/in.png', '/out.png', '/preview.png', '/thumb.json')
+    const argv = processArgv('/plugin', request({ kind: 'texture' }), '/in.png', '/out.png', '/preview.png')
     expect(argv).toContain('--pot')
     expect(argv).toContain('--seamless')
     expect(argv).not.toContain('--key')
@@ -173,7 +264,7 @@ describe('generateAsset', () => {
   test('the run lives in the project work folder, which git and Godot ignore', async () => {
     const host = fakeHost(['/games/demo/project.godot'], happyPath)
     await generateAsset(host, SETTINGS, input({}))
-    expect(host.written.get('/games/demo/.game-art/.gitignore')).toBe('runs/\n')
+    expect(host.written.get('/games/demo/.game-art/.gitignore')).toBe('runs/\nconcepts/\n')
     expect(host.written.get('/games/demo/.game-art/.gdignore')).toBe('')
     expect(host.written.get(`${RUN}/prompt.txt`)).toContain('Subject: a knight')
     expect(host.written.get(`${RUN}/codex-a.jsonl`)).toBe(CODEX_EVENTS)
@@ -184,6 +275,17 @@ describe('generateAsset', () => {
     const outcome = await generateAsset(host, SETTINGS, input({}))
     expect(host.written.has('/games/demo/.game-art/.gitignore')).toBe(false)
     expect(saved(outcome)?.runDir).toBe(`${RUN}-2`)
+  })
+
+  test('a .gitignore from an earlier version is updated; an edited one is kept; the report says to leave the folder', async () => {
+    const path = '/games/demo/.game-art/.gitignore'
+    const old = fakeHost(['/games/demo/project.godot'], happyPath, { [path]: 'runs/\n' })
+    const outcome = await generateAsset(old, SETTINGS, input({}))
+    expect(old.written.get(path)).toBe('runs/\nconcepts/\n')
+    expect(formatReport(saved(outcome) as AssetReport)).toContain('Leave the .game-art folder where it is')
+    const edited = fakeHost(['/games/demo/project.godot'], happyPath, { [path]: 'runs/\nmine/\n' })
+    await generateAsset(edited, SETTINGS, input({}))
+    expect(edited.written.has(path)).toBe(false)
   })
 
   test("Codex's own copy of the image is removed", async () => {
@@ -269,26 +371,39 @@ describe('preview', () => {
     expect(await reportBlocks(fakeHost([], () => ok()), report)).toHaveLength(1)
   })
 
-  test('picks VS Code, then WSL, then xdg-open', () => {
-    expect(openerFor(undefined, 'vscode', 'Linux version 6.18 (microsoft-standard-WSL2)')).toBe('vscode')
+  test('tries VS Code first where it is the editor, then the viewer of the system', () => {
+    expect(openersFor(undefined, 'vscode', 'Linux version 6.18 (microsoft-standard-WSL2)')).toEqual(['vscode', 'wsl'])
     // A extensão do VS Code não define TERM_PROGRAM: a superfície decide.
-    expect(openerFor('vscode', undefined, 'Linux version 6.18 (microsoft-standard-WSL2)')).toBe('vscode')
-    expect(openerFor('terminal', undefined, 'Linux version 6.18.40.1-microsoft-standard-WSL2')).toBe('wsl')
-    expect(openerFor(undefined, 'xterm', 'Linux version 6.8.0-generic')).toBe('xdg')
+    expect(openersFor('vscode', undefined, 'Linux version 6.18 (microsoft-standard-WSL2)')).toEqual(['vscode', 'wsl'])
+    expect(openersFor('vscode', undefined, 'Linux version 6.8.0-generic')).toEqual(['vscode', 'xdg'])
+    expect(openersFor('terminal', undefined, 'Linux version 6.18.40.1-microsoft-standard-WSL2')).toEqual(['wsl'])
+    expect(openersFor(undefined, 'xterm', 'Linux version 6.8.0-generic')).toEqual(['xdg'])
   })
 
   test('on WSL the path is converted and handed to explorer.exe, whatever its exit code', async () => {
     const host = fakeHost([], argv => (argv[0] === 'wslpath' ? ok('\\\\wsl.localhost\\Ubuntu\\hero.png\n') : { exitCode: 1, stdout: '', stderr: '' }))
-    expect(await openImage(host, 'wsl', '/home/me/hero.png')).toBeUndefined()
+    expect(await openImage(host, ['wsl'], '/home/me/hero.png')).toBeUndefined()
     expect(host.calls.map(call => call.argv)).toEqual([
       ['wslpath', '-w', '/home/me/hero.png'],
       ['explorer.exe', '\\\\wsl.localhost\\Ubuntu\\hero.png'],
     ])
   })
 
-  test('a viewer that fails becomes a warning, never an error', async () => {
-    const host: Host = { ...fakeHost([], () => ok()), run: async () => { throw new Error('ENOENT code') } }
-    expect(await openImage(host, 'vscode', '/x.png')).toContain('ENOENT code')
+  const DEAD_SOCKET = { exitCode: 1, stdout: '', stderr: 'Unable to connect to VS Code server: Error in request.\nError: connect ENOENT /run/user/1000/vscode-ipc.sock\n  at PipeConnectWrap' }
+
+  test('a VS Code without its socket falls back to the Windows viewer', async () => {
+    const host = fakeHost([], argv => (argv[0] === 'code' ? DEAD_SOCKET : argv[0] === 'wslpath' ? ok('C:\\hero.png\n') : { exitCode: 1, stdout: '', stderr: '' }))
+    expect(await openImage(host, ['vscode', 'wsl'], '/x.png')).toBeUndefined()
+    expect(host.calls.map(call => call.argv[0])).toEqual(['code', 'wslpath', 'explorer.exe'])
+  })
+
+  test('when no viewer opens, one warning names each reason without the stack trace', async () => {
+    const host = fakeHost([], argv => (argv[0] === 'code' ? DEAD_SOCKET : { exitCode: 3, stdout: '', stderr: '' }))
+    expect(await openImage(host, ['vscode', 'xdg'], '/x.png')).toBe(
+      'could not open /x.png (VS Code: Unable to connect to VS Code server: Error in request.; xdg-open: exit 3)',
+    )
+    const broken: Host = { ...host, run: async () => { throw new Error('ENOENT code') } }
+    expect(await openImage(broken, ['vscode'], '/x.png')).toContain('ENOENT code')
   })
 })
 
@@ -305,6 +420,12 @@ describe('style guide', () => {
     expect(codex?.argv).toContain('/games/demo/art/seed.png')
     expect(host.calls.find(call => call.argv[0] === 'uv')?.argv.join(' ')).toContain('--fit 64x64')
     expect(formatReport(saved(outcome) as AssetReport)).toContain(`Style guide applied: ${GUIDE}`)
+  })
+
+  test('more references than the image tool takes are refused before generating', () => {
+    const references = ['1', '2', '3', '4', '5', '6'].map(name => `${name}.png`)
+    expect(() => input({ references })).toThrow(/at most 5/)
+    expect(input({ references: references.slice(1) }).references).toHaveLength(5)
   })
 
   test('call references replace the guide ones and are relative to the session', () => {
@@ -383,58 +504,47 @@ describe('variants', () => {
   })
 })
 
-describe('thumbnail', () => {
-  // 2x3: vermelho, transparente / azul, verde / branco, preto.
-  const pixels = [255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255]
-  const thumb = parseThumb(JSON.stringify({ width: 2, height: 3, rgba: btoa(String.fromCharCode(...pixels)) }))
+describe('terminal picture', () => {
+  const [RED, BLUE, CLEAR] = [[255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]]
+  const DEFAULT = 0x01000000
+  const image = (width: number, pixels: number[][]): Pixels =>
+    parsePixels(JSON.stringify({ width, height: pixels.length / width, rgba: btoa(String.fromCharCode(...pixels.flat())) }))!
+  const wordsOf = (raster: Cells) => [...new Uint32Array(Uint8Array.from(atob(raster.cells), char => char.charCodeAt(0)).buffer)]
+  /** Cada célula como `glifo texto fundo`, com as cores em hexadecimal. */
+  const cellsOf = (raster: Cells) =>
+    wordsOf(raster).flatMap((word, index, all) => (index % 3 ? [] : [`${String.fromCharCode(word)} ${all[index + 1]!.toString(16)} ${all[index + 2]!.toString(16)}`]))
 
-  test('reads the pixels and refuses a file that does not add up', () => {
-    expect(thumb?.width).toBe(2)
-    expect(parseThumb(JSON.stringify({ width: 4, height: 4, rgba: btoa('xx') }))).toBeUndefined()
-    expect(parseThumb('not json')).toBeUndefined()
-    expect(parseThumb(undefined)).toBeUndefined()
+  test('refuses a file that does not add up', () => {
+    expect(parsePixels(JSON.stringify({ width: 4, height: 4, rgba: btoa('xx') }))).toBeUndefined()
+    expect(parsePixels('not json')).toBeUndefined()
+    expect(parsePixels(undefined)).toBeUndefined()
   })
 
-  test('each terminal cell shows two pixels; transparency is the terminal background, never its text colour', () => {
-    const raster = rasterOf(thumb!)
-    expect([raster.columns, raster.rows]).toEqual([2, 2])
-    const binary = atob(raster.cells)
-    const words = new Uint32Array(Uint8Array.from(binary, char => char.charCodeAt(0)).buffer)
-    expect([...words]).toEqual([
-      0x2580, 0xff0000, 0x0000ff, // vermelho sobre azul
-      0x2584, 0x00ff00, 0x01000000, // transparente sobre verde: meio bloco de baixo, fundo do terminal
-      0x2580, 0xffffff, 0x01000000, // branco; a linha ímpar de baixo fica com o fundo do terminal
-      0x2580, 0x000000, 0x01000000,
-    ])
+  test('small art keeps square pixels: one column by half a row, enlarged by whole factors only', () => {
+    const art = image(2, [RED, BLUE, BLUE, RED])
+    expect(cellsOf(rasterOf(art, 3, 9))).toEqual(['▀ ff0000 ff', '▀ ff ff0000'])
+    const doubled = rasterOf(art, 5, 9)
+    expect([doubled.columns, doubled.rows]).toEqual([4, 2])
+    expect(cellsOf(doubled)).toEqual(['█ ff0000 ff0000', '█ ff0000 ff0000', '█ ff ff', '█ ff ff', '█ ff ff', '█ ff ff', '█ ff0000 ff0000', '█ ff0000 ff0000'])
   })
 
-  test('a cell with no visible pixel is a blank', () => {
-    const empty = parseThumb(JSON.stringify({ width: 1, height: 2, rgba: btoa(String.fromCharCode(0, 0, 0, 0, 0, 0, 0, 0)) }))
-    const words = new Uint32Array(Uint8Array.from(atob(rasterOf(empty!).cells), char => char.charCodeAt(0)).buffer)
-    expect([...words]).toEqual([0x20, 0x01000000, 0x01000000])
+  test('a larger image gets four subpixels per cell, split where the two colours fit best', () => {
+    // 4x4 em duas colunas por uma linha: cada subpixel são 1x2 pixels.
+    const row = [RED, BLUE, BLUE, BLUE]
+    expect(cellsOf(rasterOf(image(4, [...row, ...row, ...row, ...row]), 2, 1))).toEqual(['▌ ff0000 ff', '█ ff ff'])
   })
 
-  test('shrinks with nearest neighbour and never enlarges', () => {
-    expect(fitThumb(thumb!, 32)).toBe(thumb)
-    const half = fitThumb(thumb!, 1)
-    expect([half.width, half.height]).toEqual([1, 1])
-    expect([...half.rgba]).toEqual([255, 0, 0, 255])
+  test('transparency is the terminal background, never its text colour', () => {
+    const row = [RED, CLEAR, CLEAR, CLEAR]
+    expect(cellsOf(rasterOf(image(4, [...row, ...row, ...row, ...row]), 2, 1))).toEqual([`▌ ff0000 ${DEFAULT.toString(16)}`, `  ${DEFAULT.toString(16)} ${DEFAULT.toString(16)}`])
+    // Altura ímpar: a metade de baixo da última linha está fora da imagem.
+    expect(cellsOf(rasterOf(image(1, [RED]), 1, 1))).toEqual([`▀ ff0000 ${DEFAULT.toString(16)}`])
   })
 
-  test('the real PNG goes inside the SVG when it fits, and nothing when it does not', () => {
-    const svg = svgWithPng('iVBORw0KGgo=', thumb!, 4)
-    expect(svg).toContain('href="data:image/png;base64,iVBORw0KGgo="')
-    expect(svg).toContain('width="8" height="12"')
-    expect(svg).toContain('image-rendering:pixelated')
-    expect(svgWithPng('A'.repeat(SVG_SOURCE_LIMIT), thumb!, 4)).toBeUndefined()
-  })
-
-  test('the SVG has one crisp square per visible pixel', () => {
-    const svg = svgOf(thumb!, 4)
-    expect(svg).toContain('width="8" height="12"')
-    expect(svg).toContain('shape-rendering="crispEdges"')
-    expect(svg.match(/<rect/g)).toHaveLength(5)
-    expect(svg).toContain('fill="#ff0000"')
+  test('keeps the aspect within the columns and the rows', () => {
+    const wide = image(200, Array.from({ length: 200 * 100 }, () => RED))
+    expect([rasterOf(wide, 80, 24).columns, rasterOf(wide, 80, 24).rows]).toEqual([80, 20])
+    expect([rasterOf(wide, 150, 24).columns, rasterOf(wide, 150, 24).rows]).toEqual([96, 24])
   })
 })
 
@@ -451,8 +561,39 @@ describe('panel', () => {
   })
 
   test('a selection that no longer exists falls back to the default', () => {
-    expect(detailOf([chest, coin], { runDir: '/r/coin/1', variant: 'a', path: '/p/assets/icons/coin.png' })).toEqual({ kind: 'saved', entry: coin, item: coin.saved[0] })
-    expect(detailOf([chest, coin], { runDir: '/gone', variant: 'a', path: '/gone.png' })).toEqual({ kind: 'pending', entry: chest })
+    expect(detailOf([chest, coin], { runDir: '/r/coin/1', path: '/p/assets/icons/coin.png' })).toEqual({ kind: 'saved', entry: coin, item: coin.saved[0] })
+    expect(detailOf([chest, coin], { runDir: '/gone', path: '/gone.png' })).toEqual({ kind: 'pending', entry: chest })
+  })
+
+  test('the kind filter keeps one kind, and shows everything when that kind is gone', () => {
+    expect(kindsIn([chest, barrel, coin])).toEqual([{ kind: 'sprite', count: 1 }, { kind: 'icon', count: 2 }])
+    expect(filterKind([chest, barrel, coin], 'icon')).toEqual([chest, coin])
+    expect(filterKind([chest, barrel, coin], 'all')).toEqual([chest, barrel, coin])
+    expect(filterKind([barrel], 'icon')).toEqual([barrel])
+    // Um run que falhou não conta nem mantém o filtro.
+    const failed = { ...chest, choices: [] }
+    expect(kindsIn([failed, barrel])).toEqual([{ kind: 'sprite', count: 1 }])
+    expect(filterKind([failed, barrel], 'icon')).toEqual([failed, barrel])
+  })
+
+  test('a run where a single variant came out still waits for the choice', () => {
+    const single = { ...chest, choices: ['b' as const] }
+    const detail = detailOf([single, barrel], null)
+    expect(detail).toEqual({ kind: 'pending', entry: single })
+    expect(shownOf(detail)).toEqual(['b'])
+    expect(optionsOf(single)).toBe('1 option')
+  })
+
+  test('a long name is cut so the columns stay aligned', () => {
+    expect(cell('styled_mutation.png', 8)).toBe('styled_…')
+    expect(cell('coin', 8)).toBe('coin    ')
+    expect(tileName('/p/styled_mutation_choice.png', 22)).toBe('styled_mutation_choice')
+    expect(tileName('/p/styled_mutation_choice.png', 12)).toBe('styled_muta…')
+    expect(tileName('coin', 12)).toBe('coin')
+  })
+
+  test('tiles: pending choices first, then the saved assets', () => {
+    expect(tilesOf([barrel, chest, coin]).map(tile => tile.item?.path ?? tile.entry.name)).toEqual(['chest', '/p/assets/sprites/barrel.png', '/p/assets/icons/coin.png'])
   })
 
   test('saved assets come by kind, in the kinds order', () => {
@@ -463,6 +604,85 @@ describe('panel', () => {
     expect(summaryOf([chest, barrel, coin])).toBe('2 assets · 1 to choose')
     expect(relativeTo('/p', '/p/assets/icons/coin.png')).toBe('assets/icons/coin.png')
     expect(relativeTo('/p', '/elsewhere/x.png')).toBe('/elsewhere/x.png')
+  })
+})
+
+describe('panel images', () => {
+  const entry = { name: 'hero', kind: 'sprite' as const, runDir: RUN, id: '20261010-112005', saved: [{ path: '/p/hero.png', width: 8, height: 8, variant: 'a' as const }], choices: ['a' as const, 'b' as const] }
+
+  test('only the variants without a picture are made, from every source at hand', async () => {
+    const host = fakeHost([`${RUN}/preview-a.png`, `${RUN}/preview-b.png`, `${RUN}/panel-b.svg`, `${RUN}/cover-b.svg`, `${RUN}/pixels-b.json`], () => ok())
+    let batches = 0
+    expect(await makePanelImages(host, '/plugin', [entry], async () => batches++)).toEqual({})
+    expect(batches).toBe(1)
+    expect(host.calls.map(call => call.argv)).toEqual([
+      ['uv', 'run', '--quiet', '/plugin/scripts/panel_images.py', '--max-chars', String(SVG_SOURCE_LIMIT), '--pixels-side', String(PIXELS_SIDE), '--picture', `${RUN}/panel-a.svg`, `${RUN}/cover-a.svg`, `${RUN}/pixels-a.json`, `${RUN}/preview-a.png`, `${RUN}/final-a.png`, '/p/hero.png'],
+    ])
+  })
+
+  test('nothing runs when every picture exists, and a script that fails says why', async () => {
+    const done = fakeHost([`${RUN}/preview-a.png`, `${RUN}/panel-a.svg`, `${RUN}/cover-a.svg`, `${RUN}/pixels-a.json`], () => ok())
+    expect(await makePanelImages(done, '/plugin', [entry], async () => {})).toEqual({})
+    expect(done.calls).toEqual([])
+    const broken = fakeHost([`${RUN}/preview-a.png`], () => ({ exitCode: 2, stdout: '', stderr: 'no pillow' }))
+    expect(await makePanelImages(broken, '/plugin', [entry], async () => {}).catch((error: Error) => error.message)).toBe('no pillow')
+    const failed = { [`${RUN}/panel-a.svg`]: 'no readable source' }
+    const partial = fakeHost([`${RUN}/preview-a.png`], () => ok(JSON.stringify({ made: 0, failed })))
+    expect(await makePanelImages(partial, '/plugin', [entry], async () => {})).toEqual(failed)
+  })
+})
+
+describe('view', () => {
+  const entry = { name: 'hero', kind: 'sprite' as const, runDir: RUN, id: '20261010-112005', saved: [{ path: '/p/hero.png', width: 8, height: 8, variant: 'a' as const }], choices: ['a' as const, 'b' as const] }
+  const DIR = '/tmp/view'
+  const viewer = { dir: DIR, sent: 'old', seq: 0, startedAt: 1000, isUp: true }
+
+  test('the request lists every variant, the saved file first', () => {
+    expect(JSON.parse(showOf(entry, ['a', 'b']))).toEqual({
+      title: 'hero',
+      runDir: RUN,
+      images: [
+        { variant: 'a', label: 'chosen a', isChosen: true, sources: ['/p/hero.png', `${RUN}/final-a.png`, `${RUN}/preview-a.png`] },
+        { variant: 'b', label: 'option b', isChosen: false, sources: [`${RUN}/final-b.png`, `${RUN}/preview-b.png`] },
+      ],
+    })
+  })
+
+  test('over Claude Code it takes the terminal; a failure or a refusal becomes a warning', async () => {
+    const host = fakeHost([], () => ok())
+    expect(await viewOver(host, '/plugin', DIR, 'x')).toBeUndefined()
+    expect(host.written.get(`${DIR}/show.json`)).toBe('x')
+    expect(host.calls).toEqual([{ argv: ['uv', 'run', '--quiet', '/plugin/scripts/view_images.py', DIR, '--show', 'show.json', '--open', 'open', '--pick', 'pick.json', '--once'], options: { terminal: true } }])
+    expect(await viewOver(fakeHost([], () => ({ exitCode: 1, stdout: '', stderr: '' })), '/plugin', DIR, 'x')).toContain('exit 1')
+    const refused: Host = { ...fakeHost([], () => ok()), run: async () => { throw new Error('no terminal here') } }
+    expect(await viewOver(refused, '/plugin', DIR, 'x')).toContain('no terminal here')
+  })
+
+  test('beside, it splits the Windows Terminal window and ends with Claude Code', async () => {
+    const host = fakeHost([], argv => (argv[0] === 'sh' ? ok('/bin/uv\n42\n') : ok()))
+    expect(await openBeside(host, '/plugin', 'Ubuntu', DIR, 'x')).toBe(true)
+    const argv = host.calls.at(-1)?.argv.join(' ')
+    expect(argv).toContain('wt.exe -w 0 split-pane')
+    expect(argv).toContain(`wsl.exe -d Ubuntu --exec /bin/uv run --quiet /plugin/scripts/view_images.py ${DIR} --show show.json --open open --pick pick.json --owner 42`)
+    expect(await openBeside(fakeHost([], () => ({ exitCode: 1, stdout: '', stderr: '' })), '/plugin', 'Ubuntu', DIR, 'x')).toBe(false)
+  })
+
+  test('the viewer gets what the pane shows, once, and hands back each pick once', async () => {
+    const host = fakeHost(['/proc/7'], () => ok(), { [`${DIR}/open`]: '7', [`${DIR}/pick.json`]: JSON.stringify({ seq: 1, runDir: RUN, variant: 'b' }) })
+    const first = await syncViewer(host, viewer, 'new', 2000)
+    expect(first).toEqual({ viewer: { ...viewer, sent: 'new', seq: 1 }, pick: { runDir: RUN, variant: 'b' } })
+    expect(host.written.get(`${DIR}/show.json`)).toBe('new')
+    host.written.clear()
+    expect(await syncViewer(host, first.viewer!, 'new', 2400)).toEqual({ viewer: first.viewer })
+    expect(host.written.size).toBe(0)
+  })
+
+  test('it is over when the viewer leaves, dies or never opens', async () => {
+    expect(await syncViewer(fakeHost([], () => ok()), viewer, 'new', 2000)).toEqual({ viewer: null })
+    expect(await syncViewer(fakeHost([], () => ok(), { [`${DIR}/open`]: '7' }), viewer, 'new', 2000)).toEqual({ viewer: null })
+    const starting = { ...viewer, isUp: false }
+    expect(await syncViewer(fakeHost([], () => ok()), starting, 'new', 2000)).toEqual({ viewer: starting })
+    expect((await syncViewer(fakeHost([], () => ok()), starting, 'new', 200000)).warning).toContain('did not open')
   })
 })
 

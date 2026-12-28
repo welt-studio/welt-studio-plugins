@@ -5,7 +5,7 @@ import { joinPath } from './engine'
 import type { Host } from './host'
 import type { Kind } from './kinds'
 import { isKind } from './request'
-import { finalFile, RUN_FILE, RUNS_DIR, SAVED_FILE, VARIANTS, workdirOf } from './workdir'
+import { finalFile, isVariant, RUN_FILE, RUNS_DIR, SAVED_FILE, workdirOf } from './workdir'
 import type { Variant } from './workdir'
 
 export type GalleryEntry = GameArtGalleryEntry
@@ -17,10 +17,6 @@ type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false
 type Expect<T extends true> = T
 export type ContractKindsMatch = Expect<Same<Kind, GalleryEntry['kind']>>
 export type ContractVariantsMatch = Expect<Same<Variant, Saved['variant']>>
-
-function isVariant(value: unknown): value is Variant {
-  return typeof value === 'string' && (VARIANTS as readonly string[]).includes(value)
-}
 
 function parseJson(text: string | undefined): unknown {
   if (text === undefined) return undefined
@@ -49,7 +45,8 @@ async function readEntry(host: Host, runDir: string, name: string, id: string): 
   const variants = Array.isArray(record?.variants) ? record.variants.filter(isVariant) : []
   const saved = parseSaved(parseJson(await host.readText(joinPath(runDir, SAVED_FILE))))
   const finals = await Promise.all(variants.map(async variant => ((await host.exists(joinPath(runDir, finalFile(variant)))) ? variant : undefined)))
-  return { name, kind: request.kind, runDir, id, saved, choices: finals.filter((variant): variant is Variant => variant !== undefined) }
+  const { frames } = (request.animation ?? {}) as Record<string, unknown>
+  return { name, kind: request.kind, ...(typeof frames === 'number' && { frames }), runDir, id, saved, choices: finals.filter((variant): variant is Variant => variant !== undefined) }
 }
 
 /** Todos os runs do projeto, do mais novo para o mais antigo. */
@@ -78,9 +75,9 @@ export function whenOf(id: string): string {
   return match ? `${match[3]}/${match[2]} ${match[4]}:${match[5]}` : id
 }
 
-/** Variações ainda sem escolha: run com mais de uma e nada gravado. */
+/** Variações ainda sem escolha: run com ao menos uma pronta (as outras podem ter falhado) e nada gravado. */
 export function isPending(entry: GalleryEntry): boolean {
-  return entry.saved.length === 0 && entry.choices.length > 1
+  return entry.saved.length === 0 && entry.choices.length > 0
 }
 
 /** Os arquivos que a engine cria ao lado de uma imagem importada (Godot: .import; Unity: .meta). */

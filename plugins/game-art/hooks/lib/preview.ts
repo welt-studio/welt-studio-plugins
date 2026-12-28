@@ -2,39 +2,55 @@
 
 import type { AssetOutcome, AssetReport, VariantsReport } from './asset'
 import { formatReport, formatVariant, formatVariants } from './asset'
-import type { Host } from './host'
+import { messageOf } from './host'
+import type { Host, RunResult } from './host'
 
 /**
  * Por onde abrir uma imagem: VS Code (a extensão, ou o terminal integrado, inclusive Remote-WSL), o Windows a partir do
  * WSL, ou o Linux. A extensão não define `TERM_PROGRAM`, então a superfície que desenhou o clique decide quando há uma.
  */
-export const OPENERS = ['vscode', 'wsl', 'xdg'] as const
-export type Opener = (typeof OPENERS)[number]
+export type Opener = 'vscode' | 'wsl' | 'xdg'
 
-export function openerFor(surface: string | undefined, termProgram: string | undefined, procVersion: string | undefined): Opener {
-  if (surface === 'vscode' || termProgram === 'vscode') return 'vscode'
-  return /microsoft/i.test(procVersion ?? '') ? 'wsl' : 'xdg'
+/** Na ordem de tentativa: o VS Code pode estar sem o socket do comando `code`, e aí vale o visualizador do sistema. */
+export function openersFor(surface: string | undefined, termProgram: string | undefined, procVersion: string | undefined): Opener[] {
+  const system: Opener = /microsoft/i.test(procVersion ?? '') ? 'wsl' : 'xdg'
+  return surface === 'vscode' || termProgram === 'vscode' ? ['vscode', system] : [system]
 }
 
-/** Abre o PNG; devolve um aviso quando não deu, nunca lança. */
-export async function openImage(host: Host, opener: Opener, path: string): Promise<string | undefined> {
+/** O motivo de um comando que falhou: só a primeira linha, o resto é stack trace. */
+function reasonOf(result: RunResult): string {
+  return result.stderr.trim().split('\n')[0] || `exit ${result.exitCode}`
+}
+
+async function openWith(host: Host, opener: Opener, path: string): Promise<string | undefined> {
   try {
     if (opener === 'vscode') {
       const opened = await host.run(['code', path])
-      return opened.exitCode === 0 ? undefined : `could not open the image in VS Code: ${opened.stderr.trim()}`
+      return opened.exitCode === 0 ? undefined : `VS Code: ${reasonOf(opened)}`
     }
     if (opener === 'wsl') {
       const converted = await host.run(['wslpath', '-w', path])
-      if (converted.exitCode !== 0) return `could not convert the path for Windows: ${converted.stderr.trim()}`
-      // O explorer.exe sai com 1 mesmo quando abre: o código de saída não diz nada.
-      await host.run(['explorer.exe', converted.stdout.trim()])
-      return undefined
+      if (converted.exitCode !== 0) return `wslpath: ${reasonOf(converted)}`
+      // O explorer.exe sai com 1 mesmo quando abre: só o stderr (a ponte com o Windows caída) diz que falhou.
+      const opened = await host.run(['explorer.exe', converted.stdout.trim()])
+      return opened.stderr.trim() === '' ? undefined : `Windows: ${reasonOf(opened)}`
     }
     const opened = await host.run(['xdg-open', path])
-    return opened.exitCode === 0 ? undefined : `could not open the image with xdg-open: ${opened.stderr.trim()}`
+    return opened.exitCode === 0 ? undefined : `xdg-open: ${reasonOf(opened)}`
   } catch (error) {
-    return `could not open the image: ${error instanceof Error ? error.message : String(error)}`
+    return `${opener}: ${messageOf(error)}`
   }
+}
+
+/** Abre o PNG no primeiro visualizador que funcionar; devolve um aviso quando nenhum abriu, nunca lança. */
+export async function openImage(host: Host, openers: readonly Opener[], path: string): Promise<string | undefined> {
+  const failures: string[] = []
+  for (const opener of openers) {
+    const failed = await openWith(host, opener, path)
+    if (failed === undefined) return undefined
+    failures.push(failed)
+  }
+  return `could not open ${path} (${failures.join('; ')})`
 }
 
 /** Blocos como a Messages API os escreve: o engine repassa a resposta da tool assim para o modelo. */
